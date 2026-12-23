@@ -55,6 +55,8 @@ vim.lsp.enable('dascript')
 
 `compiler` is `daslang` from `PATH` by default. Other settings are optional and have the same names and defaults as in VS Code, for example `dascript.project.file` is `project = { file = '...' }`.
 
+Without `dascript.project.file` the nearest `*.das_project` is used, from the directory of the file up to the workspace folder. A directory with several projects needs the setting.
+
 Completion is available with `<C-x><C-o>`. To open it automatically after `.`:
 
 ```lua
