@@ -29,6 +29,13 @@ export function findProjectFile(file: string, workspaceFolder: string): string |
 	}
 }
 
+export interface Compiler {
+	path: string
+	scriptDir: string
+	/** arguments from settings, for example -dasroot */
+	args: (script: string) => string[]
+}
+
 export interface ResolvedModule {
 	/** both are empty when the project leaves the name to the default rules */
 	mod: string
@@ -88,18 +95,18 @@ function collectCandidates(projectFile: string): Candidates {
 	return { names, used }
 }
 
-function runResolver(compiler: string, scriptDir: string, projectFile: string, from: string, names: string[], onError?: (output: string) => void): Promise<Map<string, ResolvedModule> | null> {
-	const script = path.join(scriptDir, 'resolve_requires.das')
+function runResolver(compiler: Compiler, projectFile: string, from: string, names: string[], onError?: (output: string) => void): Promise<Map<string, ResolvedModule> | null> {
+	const script = path.join(compiler.scriptDir, 'resolve_requires.das')
 	if (!fs.existsSync(script)) // old compiler
 		return Promise.resolve(null)
 	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'das_requires_'))
 	const namesFile = path.join(tempDir, 'names')
 	const resultFile = path.join(tempDir, 'result')
 	fs.writeFileSync(namesFile, names.join('\n'))
-	const args = [script, '--', '--project-file', projectFile, '--from', from, '--names', namesFile, '--result', resultFile]
+	const args = [...compiler.args(script), '--project-file', projectFile, '--from', from, '--names', namesFile, '--result', resultFile]
 	return new Promise<Map<string, ResolvedModule> | null>(resolve => {
 		let output = ''
-		const child = spawn(compiler, args, { cwd: scriptDir, timeout: TIMEOUT })
+		const child = spawn(compiler.path, args, { cwd: compiler.scriptDir, timeout: TIMEOUT })
 		child.stdout.on('data', data => output += data)
 		child.stderr.on('data', data => output += data)
 		child.on('error', error => {
@@ -127,16 +134,16 @@ function runResolver(compiler: string, scriptDir: string, projectFile: string, f
 const checkedProjects = new Map<string, Promise<boolean>>()
 
 /** The compiler can't check files at all when the project is broken. `onError` is called once for each version of the project */
-export function isProjectValid(compiler: string, scriptDir: string, projectFile: string, onError: (output: string) => void): Promise<boolean> {
+export function isProjectValid(compiler: Compiler, projectFile: string, onError: (output: string) => void): Promise<boolean> {
 	let time = 0
 	try {
 		time = fs.statSync(projectFile).mtimeMs
 	}
 	catch { /* empty */ }
-	const key = [compiler, projectFile, time].join('\n')
+	const key = [compiler.path, ...compiler.args(''), projectFile, time].join('\n')
 	let res = checkedProjects.get(key)
 	if (!res) {
-		res = runResolver(compiler, scriptDir, projectFile, projectFile, [], onError).then(it => it !== null)
+		res = runResolver(compiler, projectFile, projectFile, [], onError).then(it => it !== null)
 		checkedProjects.set(key, res)
 	}
 	return res
@@ -158,10 +165,10 @@ export interface ProjectModules {
 	isDefault: (name: string) => boolean
 }
 
-async function resolveModules(compiler: string, scriptDir: string, projectFile: string, from: string, libraryNames: string[], builtinMods: string[]): Promise<ProjectModules | null> {
+async function resolveModules(compiler: Compiler, projectFile: string, from: string, libraryNames: string[], builtinMods: string[]): Promise<ProjectModules | null> {
 	const { names, used } = collectCandidates(projectFile)
 	libraryNames.forEach(it => names.add(it))
-	const resolved = await runResolver(compiler, scriptDir, projectFile, from, [...names])
+	const resolved = await runResolver(compiler, projectFile, from, [...names])
 	if (!resolved)
 		return null
 
@@ -203,13 +210,13 @@ async function resolveModules(compiler: string, scriptDir: string, projectFile: 
 
 const cache = new Map<string, { time: number, result: Promise<ProjectModules | null> }>()
 
-export function getProjectModules(compiler: string, scriptDir: string, projectFile: string, from: string, libraryNames: string[], builtinMods: string[]): Promise<ProjectModules | null> {
-	const key = [compiler, projectFile, from].join('\n')
+export function getProjectModules(compiler: Compiler, projectFile: string, from: string, libraryNames: string[], builtinMods: string[]): Promise<ProjectModules | null> {
+	const key = [compiler.path, ...compiler.args(''), projectFile, from].join('\n')
 	const now = Date.now()
 	const cached = cache.get(key)
 	if (cached && now - cached.time < CACHE_TIME)
 		return cached.result
-	const result = resolveModules(compiler, scriptDir, projectFile, from, libraryNames, builtinMods).catch(e => {
+	const result = resolveModules(compiler, projectFile, from, libraryNames, builtinMods).catch(e => {
 		console.error('Failed to resolve project modules', e)
 		return null
 	})

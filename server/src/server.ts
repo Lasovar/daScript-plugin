@@ -45,7 +45,7 @@ import { DasSettings, defaultSettings, documentSettings, mergePushedSettings, me
 import { findScope, findTypePosition } from './completionContext'
 import { PositionMapper } from './positionMapper'
 import { TypeNames, collectTypeNames, restoreTypeNames } from './typeNames'
-import { findProjectFile, getProjectModules, isProjectValid } from './projectFile'
+import { Compiler, findProjectFile, getProjectModules, isProjectValid } from './projectFile'
 import { applyProject, findRequirePosition, getRequireItems } from './requireCompletion'
 import path = require('path')
 import fs = require('fs')
@@ -1003,7 +1003,7 @@ connection.onCompletion(async (textDocumentPosition) => {
 			return items
 		// names without the typed prefix, the result is reused while typing
 		const library = getRequireItems({ path: '', finished: false }, range, file, compiler.dasRoot, compiler.builtinMods, new Set()).map(it => it.label)
-		const project = await getProjectModules(compilerPath, scriptDir, projectFile, file, library, compiler.builtinMods)
+		const project = await getProjectModules(getProjectCompiler(settings, file, scriptDir), projectFile, file, library, compiler.builtinMods)
 		return project ? applyProject(items, project, projectFile, range, required) : items
 	}
 	const typePosition = findTypePosition(textBefore)
@@ -2169,6 +2169,19 @@ function getCompiler(settings: DasSettings, filePath: string): string {
 	return settings.compiler?.replace('${workspaceFolder}', getWorkspaceFolder(filePath))
 }
 
+function getCompilerArgs(settings: DasSettings, filePath: string, script: string): string[] {
+	const args = settings.server.args.map(
+		p => p.replace('${file}', script).replace('${workspaceFolder}', getWorkspaceFolder(filePath))
+	)
+	if (args.indexOf('--') < 0)
+		args.push('--')
+	return args
+}
+
+function getProjectCompiler(settings: DasSettings, filePath: string, scriptDir: string): Compiler {
+	return { path: getCompiler(settings, filePath), scriptDir, args: script => getCompilerArgs(settings, filePath, script) }
+}
+
 /** Project from settings or the nearest one in the workspace */
 async function getProjectFile(settings: DasSettings, filePath: string, scriptDir: string): Promise<string> {
 	const workspaceFolder = getWorkspaceFolder(filePath)
@@ -2177,7 +2190,7 @@ async function getProjectFile(settings: DasSettings, filePath: string, scriptDir
 	const projectFile = findProjectFile(filePath, workspaceFolder)
 	if (!projectFile)
 		return null
-	const isValid = await isProjectValid(getCompiler(settings, filePath), scriptDir, projectFile, output => {
+	const isValid = await isProjectValid(getProjectCompiler(settings, filePath, scriptDir), projectFile, output => {
 		connection.sendNotification(ShowMessageNotification.type, { type: MessageType.Warning, message: `${path.basename(projectFile)} is ignored, it can't be loaded: ${output.trim().split('\n').slice(0, 3).join('\n')}` })
 	})
 	return isValid ? projectFile : null
@@ -2244,7 +2257,6 @@ async function validateTextDocumentInternal(key: string, textDocument: TextDocum
 	fs.writeFileSync(tempFilePath, textDocument.getText())
 	fs.writeFileSync(resultFilePath, '')
 
-	const workspaceFolder = getWorkspaceFolder(filePath)
 	const compiler = getCompiler(settings, filePath)
 	const scriptPath = process.argv[1]
 	const serverRoot = path.dirname(path.dirname(scriptPath))
@@ -2253,11 +2265,7 @@ async function validateTextDocumentInternal(key: string, textDocument: TextDocum
 	// resolves regardless of how daslang is configured to search modules.
 	const cwd = scriptDir
 	const validateFilePath = path.join(scriptDir, 'validate_file.das')
-	const args = settings.server.args.map(
-		p => p.replace('${file}', validateFilePath).replace('${workspaceFolder}', workspaceFolder)
-	)
-	if (args.indexOf('--') < 0)
-		args.push('--')
+	const args = getCompilerArgs(settings, filePath, validateFilePath)
 	args.push('--file', tempFilePath)
 	args.push('--original-file', filePath)
 	args.push('--result', resultFilePath)
@@ -2286,7 +2294,7 @@ async function validateTextDocumentInternal(key: string, textDocument: TextDocum
 	if (textDocument == globalCompletionFile)
 		args.push('--global-completion')
 	for (const rootName in settings.project.fileAccessRoots) {
-		const fixedRoot = settings.project.fileAccessRoots[rootName].replace('${workspaceFolder}', workspaceFolder)
+		const fixedRoot = settings.project.fileAccessRoots[rootName].replace('${workspaceFolder}', getWorkspaceFolder(filePath))
 		args.push('--file-access-root', `${rootName}:${fixedRoot}`)
 	}
 	if (extra.autoFormat)
