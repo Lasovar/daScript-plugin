@@ -45,6 +45,7 @@ import { DasSettings, defaultSettings, documentSettings, mergePushedSettings, me
 import { findScope, findTypePosition } from './completionContext'
 import { PositionMapper } from './positionMapper'
 import { TypeNames, collectTypeNames, restoreTypeNames } from './typeNames'
+import { findRequirePosition, getRequireItems } from './requireCompletion'
 import path = require('path')
 import fs = require('fs')
 import os = require('os')
@@ -196,7 +197,7 @@ connection.onInitialize((params) => {
 		capabilities: {
 			completionProvider: {
 				resolveProvider: false,
-				triggerCharacters: ['.'],
+				triggerCharacters: ['.', '/'], // `/` is used only in require
 			},
 			hoverProvider: true,
 			definitionProvider: true,
@@ -286,11 +287,6 @@ interface CallChain {
 	delimiter: Delimiter
 	delimiterRange: Range
 	brackets: Brackets
-}
-
-function findRequirement(doc: TextDocument, fileData: FixedValidationResult, pos: Position): boolean {
-	const line = doc.getText(Range.create(pos.line, 0, pos.line, pos.character))
-	return line.startsWith('require ')
 }
 
 interface StructCtor {
@@ -977,10 +973,27 @@ async function getCompletionItems(textDocumentPosition: CompletionParams): Promi
 	const doc = documents.get(textDocumentPosition.textDocument.uri)
 	if (!doc)
 		return getGlobalCompletionItems()
+	const lineBefore = doc.getText(Range.create(Position.create(textDocumentPosition.position.line, 0), textDocumentPosition.position))
+	const requirePosition = findRequirePosition(lineBefore)
+	if (!requirePosition && textDocumentPosition.context?.triggerCharacter === '/')
+		return null
 	const fileData = await getDocumentDataFast(textDocumentPosition.textDocument.uri)
 	if (!fileData)
 		return getGlobalCompletionItems()
 	const textBefore = doc.getText(Range.create(Position.create(0, 0), textDocumentPosition.position))
+	if (requirePosition) {
+		const pos = textDocumentPosition.position
+		const required = new Set<string>()
+		doc.getText().split('\n').forEach((line, idx) => {
+			const match = /^\s*require\s+([^\s?]+)/.exec(line)
+			if (match && idx !== pos.line)
+				required.add(match[1])
+		})
+		// result of the edited file can be empty because of errors
+		const compiler = validatingResults.get(globalCompletionFile.uri) ?? fileData
+		const range = Range.create(Position.create(pos.line, pos.character - requirePosition.path.length), pos)
+		return getRequireItems(requirePosition, range, URI.parse(doc.uri).fsPath, compiler.dasRoot, compiler.builtinMods, required)
+	}
 	const typePosition = findTypePosition(textBefore)
 	if (typePosition)
 		return getTypeCompletionItems(fileData, typePosition.mod)
@@ -1162,14 +1175,6 @@ async function getCompletionItems(textDocumentPosition: CompletionParams): Promi
 		}
 		if (mergeWithFileCompletion) {
 			items.push(...await getExpressionItems())
-		}
-		return items
-	}
-	if (findRequirement(doc, fileData, textDocumentPosition.position)) {
-		const items: CompletionItem[] = []
-		for (const it of fileData.completionItems) {
-			if (it.kind == CompletionItemKind.Module)
-				items.push(it)
 		}
 		return items
 	}
