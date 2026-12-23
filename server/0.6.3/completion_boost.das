@@ -157,6 +157,8 @@ struct CompletionStruct : CompletionAt {
     @optional isLambda : bool
     @optional isMacro : bool
     @optional isGenerator : bool
+    @optional templateKind : string // variant or tuple, [template_variant(T)] struct template Option
+    @optional templateParams : array<string>
     @optional isAnnotation : bool // [annotation], can't be used as a type
     @optional gen : bool
 }
@@ -176,6 +178,18 @@ def parse_struct(var res : CompletionContext; s : Structure?) {
         parse_struct(res, s.parent)
         st.parentName = s.parent.name |> string()
         st.parentMod = s.parent._module != null ? "{s.parent._module.name}" : ""
+    }
+    for (ann in s.annotations) {
+        if (ann.annotation == null) {
+            continue
+        }
+        let annName = "{ann.annotation.name}"
+        if (annName == "template_variant" || annName == "template_tuple") {
+            st.templateKind = annName == "template_variant" ? "variant" : "tuple"
+            for (arg in ann.arguments) {
+                st.templateParams |> push("{arg.name}")
+            }
+        }
     }
     for (f in s.fields) {
         var field <- CompletionStructField(name = "{f.name}")

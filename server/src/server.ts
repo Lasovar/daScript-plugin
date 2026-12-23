@@ -43,6 +43,8 @@ import { URI } from 'vscode-uri'
 import { AtToRange, AtToUri, BEFORE_ALL_SORT, BaseType, Brackets, CompletionAt, CompletionEnum, CompletionResult, CompletionStruct, DasToken, Delimiter, EXTENSION_FN_SORT, FIELD_SORT, FixedValidationResult, BUILTIN_SORT, CURRENT_MODULE_SORT, KEYWORD_SORT, LOCAL_SORT, REQUIRED_MODULE_SORT, moduleSort, ModuleRequirement, OPERATOR_SORT, PROPERTY_PREFIX, PROPERTY_SORT, TokenKind, ValidationResult, addUniqueLocation, addValidLocation, closedBracketPos, describeToken, enumDetail, enumDocs, enumValueDetail, enumValueDocs, findEnum, findFunction, findStruct, findTypeDecl, findTypeDef, findTypeDefNoMod, fixPropertyName, funcDetail, funcDocs, getParentStruct, globalDetail, globalDocs, isPositionLess, isPositionLessOrEqual, isRangeEqual, isRangeLengthZero, isRangeLess, isRangeZeroEmpty, isSpaceChar, isValidIdChar, isValidLocation, posInRange, primitiveBaseType, rangeCenter, rangeLength, tdkName, structDetail, structDocs, structFieldDetail, structFieldDocs, typeDeclCompletion, typeDeclDefinition, typeDeclDetail, typeDeclDocs, typeDeclFieldDetail, typeDeclIter, typedeclAssignOperator, typedefDetail, typedefDocs, CompletionTypeDef, CompletionFunction } from './completion'
 import { DasSettings, defaultSettings, documentSettings, mergePushedSettings, mergeSettings } from './dasSettings'
 import { findScope, findTypePosition } from './completionContext'
+import { PositionMapper } from './positionMapper'
+import { TypeNames, collectTypeNames, restoreTypeNames } from './typeNames'
 import path = require('path')
 import fs = require('fs')
 import os = require('os')
@@ -952,7 +954,7 @@ function getScopeCompletionItems(fileData: FixedValidationResult, textBefore: st
 				const d = Math.abs(tok._range.start.line - v.line)
 				if (d < distance) {
 					distance = d
-					detail = describeToken(tok, fileData.completion, getGlobalCompletion())
+					detail = restoreTypeNames(describeToken(tok, fileData.completion, getGlobalCompletion()), getTypeNames(fileData))
 				}
 			}
 		}
@@ -1195,7 +1197,9 @@ connection.onHover(async (textDocumentPosition) => {
 		if (!first)
 			res += '\n\n'
 		first = false
-		res += describeToken(tok, fileData.completion, globalCompletion)
+		const description = describeToken(tok, fileData.completion, globalCompletion)
+		// type itself is described by its structure
+		res += tok.kind == TokenKind.Typedecl ? description : restoreTypeNames(description, getTypeNames(fileData))
 
 		if (settings.hovers.verbose) {
 
@@ -1574,13 +1578,23 @@ connection.onColorPresentation(async (params: ColorPresentationParams): Promise<
 	return [{ label: `0x${color}` }]
 })
 
+function getTypeNames(fileData: FixedValidationResult): TypeNames {
+	if (!fileData.typeNames)
+		fileData.typeNames = collectTypeNames(fileData.uri, [fileData.completion, getGlobalCompletion()])
+	return fileData.typeNames
+}
+
 connection.languages.inlayHint.on(async (inlayHintParams) => {
 	const doc = documents.get(inlayHintParams.textDocument.uri)
 	if (!doc)
 		return null
 	const fileData = await getDocumentDataFast(inlayHintParams.textDocument.uri)
-	if (!fileData || fileData.errors.length > 0 || doc.version != fileData.fileVersion)
+	if (!fileData || fileData.tokensText === undefined)
 		return null
+	// while the file is being edited or has errors, show hints of the last compiled version
+	const docText = doc.getText()
+	const mapper = docText !== fileData.tokensText ? new PositionMapper(fileData.tokensText, docText) : null
+	const typeNames = getTypeNames(fileData)
 	const settings = await getDocumentSettings(inlayHintParams.textDocument.uri)
 	const maxLength = settings.inlayHints?.maxLength ?? 0
 	const res: InlayHint[] = []
@@ -1604,9 +1618,17 @@ connection.languages.inlayHint.on(async (inlayHintParams) => {
 		const token = fileData.tokens[idx]
 		let nextToken = fileData.tokens[idx + 1]
 		++idx
-		if (isPositionLessOrEqual(inlayHintParams.range.start, token._range.start)
-			&& isPositionLess(token._range.end, inlayHintParams.range.end)
-			&& token._uri == inlayHintParams.textDocument.uri) {
+		if (token._uri != inlayHintParams.textDocument.uri)
+			continue
+		const mapped = mapper ? mapper.map(token._range) : { range: token._range, edited: false }
+		if (!mapped)
+			continue
+		const tokenRange = mapped.range
+		// the type could be already written in the edited line, or function arguments aren't finished
+		const hasType = (pos: Position) => mapped.edited
+			&& /^\s*(:(?!=)|->|\()/.test(doc.getText(Range.create(pos, Position.create(pos.line + 1, 0))))
+		if (isPositionLessOrEqual(inlayHintParams.range.start, tokenRange.start)
+			&& isPositionLess(tokenRange.end, inlayHintParams.range.end)) {
 			// console.log(token)
 			if (token.kind == TokenKind.ExprLet || token.kind == TokenKind.ExprFor || token.kind == TokenKind.FuncArg || token.kind == TokenKind.BlockArg) {
 				// ignore let generated in dascript generateComprehension(...)
@@ -1614,11 +1636,13 @@ connection.languages.inlayHint.on(async (inlayHintParams) => {
 					continue
 				// sometimes typedecl cover whole let expression, ignore it case
 				if (nextToken.kind != TokenKind.Typedecl || isRangeLengthZero(nextToken._range) || isPositionLessOrEqual(nextToken._range.start, token._range.start)) {
-					const short = tdkName(token.tdk)
+					const short = restoreTypeNames(tdkName(token.tdk), typeNames)
 					// addToken(short, token)
+					if (hasType(tokenRange.end))
+						continue
 					pushHint({
 						label: `: ${short}`,
-						position: token._range.end,
+						position: tokenRange.end,
 						kind: InlayHintKind.Type,
 					})
 				}
@@ -1635,11 +1659,14 @@ connection.languages.inlayHint.on(async (inlayHintParams) => {
 					}
 				}
 				if (nextToken.kind != TokenKind.Typedecl || isRangeLengthZero(nextToken._range)) {
-					const short = tdkName(token.tdk)
+					const short = restoreTypeNames(tdkName(token.tdk), typeNames)
 					// addToken(short, token)
+					const position = closedBracketPos(doc, tokenRange.end)
+					if (hasType(position))
+						continue
 					pushHint({
 						label: `: ${short}`,
-						position: closedBracketPos(doc, token._range.end),
+						position: position,
 						kind: InlayHintKind.Type,
 					})
 				}
@@ -2446,8 +2473,12 @@ function storeValidationResult(settings: DasSettings, doc: TextDocument, res: Va
 		fixedResults.completion = prev.completion
 		fixedResults.completionItems = prev.completionItems
 		fixedResults.tokens = prev.tokens
+		fixedResults.tokensText = prev.tokensText
+		fixedResults.typeNames = prev.typeNames
 	}
 	else {
+		if (res.errors.length == 0)
+			fixedResults.tokensText = doc.getText()
 		const globalCompletionRes = uri != globalCompletionFile.uri ? validatingResults.get(globalCompletionFile.uri) : null
 		const globalCompletion = globalCompletionRes ? globalCompletionRes.completion : null
 		const isGlobalCompletion = uri == globalCompletionFile.uri
