@@ -1640,9 +1640,8 @@ connection.languages.inlayHint.on(async (inlayHintParams) => {
 		if (!mapped)
 			continue
 		const tokenRange = mapped.range
-		// the type could be already written in the edited line, or function arguments aren't finished
-		const hasType = (pos: Position) => mapped.edited
-			&& /^\s*(:(?!=)|->|\()/.test(doc.getText(Range.create(pos, Position.create(pos.line + 1, 0))))
+		// typedecl isn't always the next token, check the text for an explicit type. Function arguments can be unfinished while editing
+		const hasType = (pos: Position) => /^\s*(:(?!=)|->|\()/.test(doc.getText(Range.create(pos, Position.create(pos.line + 1, 0))))
 		if (isPositionLessOrEqual(inlayHintParams.range.start, tokenRange.start)
 			&& isPositionLess(tokenRange.end, inlayHintParams.range.end)) {
 			// console.log(token)
