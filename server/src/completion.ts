@@ -1,3 +1,4 @@
+import { TypeNames } from './typeNames'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { CompletionItem, CompletionItemKind, Diagnostic, Location, Position, Range, WorkspaceFolder, integer } from 'vscode-languageserver/node'
 import { URI } from 'vscode-uri'
@@ -430,6 +431,8 @@ export interface CompletionStruct extends CompletionAt {
     isLambda: boolean
     isMacro: boolean
     isGenerator: boolean
+    templateKind?: string // variant or tuple, see typeNames.ts
+    templateParams?: string[]
     isAnnotation?: boolean // function/structure annotation, not a type
     gen: boolean
 }
@@ -1076,6 +1079,8 @@ export interface FixedValidationResult extends ValidationResult {
     completionItems: CompletionItem[]
     filesCache: Map<string, string>
     diagnostics: Map<string, Diagnostic[]>
+    tokensText?: string // text of the version which tokens belong to, undefined if the file was never compiled
+    typeNames?: TypeNames
 }
 
 export function posInRange(pos: Position, range: Range) {
