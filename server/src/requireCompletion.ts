@@ -1,5 +1,6 @@
 import { CompletionItem, CompletionItemKind, Range, TextEdit } from 'vscode-languageserver/node'
 import { BUILTIN_SORT, CURRENT_MODULE_SORT, KEYWORD_SORT, REQUIRED_MODULE_SORT } from './completion'
+import { ProjectModules } from './projectFile'
 import fs = require('fs')
 import path = require('path')
 
@@ -94,6 +95,26 @@ function hasModules(dir: string, depth: number): boolean {
 
 function isSourceDir(entry: fs.Dirent): boolean {
 	return entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules'
+}
+
+/** Uses names from the project, names which the project leaves to the default rules are taken from `items` */
+export function applyProject(items: CompletionItem[], project: ProjectModules, projectFile: string, range: Range, required: Set<string>): CompletionItem[] {
+	const res = items.filter(it => it.kind !== CompletionItemKind.Folder && !project.modules.has(it.label) && project.isDefault(it.label))
+	const root = path.dirname(projectFile)
+	for (const [label, file] of project.modules) {
+		if (required.has(label))
+			continue
+		const inside = file && !path.relative(root, file).startsWith('..')
+		res.push({
+			label,
+			kind: CompletionItemKind.Module,
+			detail: file || 'builtin module',
+			sortText: !file ? BUILTIN_SORT : inside ? CURRENT_MODULE_SORT : REQUIRED_MODULE_SORT,
+			filterText: label,
+			textEdit: TextEdit.replace(range, label),
+		})
+	}
+	return res
 }
 
 /**

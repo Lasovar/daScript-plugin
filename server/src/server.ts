@@ -30,7 +30,7 @@ import {
 	WorkspaceEdit,
 	WorkspaceFolder,
 	createConnection,
-	integer
+	integer, MessageType, ShowMessageNotification
 } from 'vscode-languageserver/node'
 
 import {
@@ -45,7 +45,8 @@ import { DasSettings, defaultSettings, documentSettings, mergePushedSettings, me
 import { findScope, findTypePosition } from './completionContext'
 import { PositionMapper } from './positionMapper'
 import { TypeNames, collectTypeNames, restoreTypeNames } from './typeNames'
-import { findRequirePosition, getRequireItems } from './requireCompletion'
+import { findProjectFile, getProjectModules, isProjectValid } from './projectFile'
+import { applyProject, findRequirePosition, getRequireItems } from './requireCompletion'
 import path = require('path')
 import fs = require('fs')
 import os = require('os')
@@ -992,7 +993,18 @@ connection.onCompletion(async (textDocumentPosition) => {
 		// result of the edited file can be empty because of errors
 		const compiler = validatingResults.get(globalCompletionFile.uri) ?? fileData
 		const range = Range.create(Position.create(pos.line, pos.character - requirePosition.path.length), pos)
-		return getRequireItems(requirePosition, range, URI.parse(doc.uri).fsPath, compiler.dasRoot, compiler.builtinMods, required)
+		const file = URI.parse(doc.uri).fsPath
+		const items = getRequireItems(requirePosition, range, file, compiler.dasRoot, compiler.builtinMods, required)
+		const settings = await getDocumentSettings(doc.uri)
+		const compilerPath = getCompiler(settings, file)
+		const scriptDir = await detectScriptDir(compilerPath, path.dirname(path.dirname(process.argv[1])))
+		const projectFile = await getProjectFile(settings, file, scriptDir)
+		if (!projectFile || requirePosition.finished)
+			return items
+		// names without the typed prefix, the result is reused while typing
+		const library = getRequireItems({ path: '', finished: false }, range, file, compiler.dasRoot, compiler.builtinMods, new Set()).map(it => it.label)
+		const project = await getProjectModules(compilerPath, scriptDir, projectFile, file, library, compiler.builtinMods)
+		return project ? applyProject(items, project, projectFile, range, required) : items
 	}
 	const typePosition = findTypePosition(textBefore)
 	if (typePosition)
@@ -2149,6 +2161,28 @@ async function validateWorkspaceFolder(dir: string, params: WorkspaceValidationP
 	)
 }
 
+function getWorkspaceFolder(filePath: string): string {
+	return workspaceFolders.length > 0 ? URI.parse(workspaceFolders[0].uri).fsPath : path.dirname(filePath)
+}
+
+function getCompiler(settings: DasSettings, filePath: string): string {
+	return settings.compiler?.replace('${workspaceFolder}', getWorkspaceFolder(filePath))
+}
+
+/** Project from settings or the nearest one in the workspace */
+async function getProjectFile(settings: DasSettings, filePath: string, scriptDir: string): Promise<string> {
+	const workspaceFolder = getWorkspaceFolder(filePath)
+	if (settings.project.file)
+		return settings.project.file.replace('${workspaceFolder}', workspaceFolder)
+	const projectFile = findProjectFile(filePath, workspaceFolder)
+	if (!projectFile)
+		return null
+	const isValid = await isProjectValid(getCompiler(settings, filePath), scriptDir, projectFile, output => {
+		connection.sendNotification(ShowMessageNotification.type, { type: MessageType.Warning, message: `${path.basename(projectFile)} is ignored, it can't be loaded: ${output.trim().split('\n').slice(0, 3).join('\n')}` })
+	})
+	return isValid ? projectFile : null
+}
+
 async function validateTextDocument(textDocument: TextDocument, extra: { autoFormat?: boolean } = { autoFormat: false }): Promise<void> {
 	const fileUri = textDocument.uri
 	const fileVersion = textDocument.version
@@ -2210,11 +2244,8 @@ async function validateTextDocumentInternal(key: string, textDocument: TextDocum
 	fs.writeFileSync(tempFilePath, textDocument.getText())
 	fs.writeFileSync(resultFilePath, '')
 
-	const workspaceFolder = workspaceFolders.length > 0 ? URI.parse(workspaceFolders[0].uri).fsPath : path.dirname(filePath)
-	let compiler = settings.compiler
-	if (compiler) {
-		compiler = compiler.replace('${workspaceFolder}', workspaceFolder)
-	}
+	const workspaceFolder = getWorkspaceFolder(filePath)
+	const compiler = getCompiler(settings, filePath)
 	const scriptPath = process.argv[1]
 	const serverRoot = path.dirname(path.dirname(scriptPath))
 	const scriptDir = await detectScriptDir(compiler, serverRoot)
@@ -2230,11 +2261,9 @@ async function validateTextDocumentInternal(key: string, textDocument: TextDocum
 	args.push('--file', tempFilePath)
 	args.push('--original-file', filePath)
 	args.push('--result', resultFilePath)
-	let projectFile = settings.project.file
-	if (projectFile) {
-		projectFile = projectFile.replace('${workspaceFolder}', workspaceFolder)
+	const projectFile = textDocument == globalCompletionFile && !settings.project.file ? null : await getProjectFile(settings, filePath, scriptDir)
+	if (projectFile)
 		args.push('--project-file', projectFile)
-	}
 	if (settings.policies?.no_global_variables)
 		args.push('--no-global-variables')
 	if (settings.policies?.no_unused_block_arguments)
