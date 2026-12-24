@@ -1711,6 +1711,9 @@ connection.languages.inlayHint.on(async (inlayHintParams) => {
 				}
 				if (nextToken.kind != TokenKind.Typedecl || isRangeLengthZero(nextToken._range)) {
 					const short = restoreTypeNames(tdkName(token.tdk), typeNames)
+					// nothing is returned, the hint is only noise
+					if (short === 'void')
+						continue
 					// addToken(short, token)
 					const position = closedBracketPos(doc, tokenRange.end)
 					if (hasType(position))
