@@ -16,6 +16,7 @@ export interface DasSettings {
 	};
 	inlayHints?: {
 		maxLength?: integer; // hide hints longer than this (0 - no limit)
+		showVoid?: boolean; // show `: void` for functions which don't return a value
 	};
 	policies?: {
 		no_global_variables?: boolean;
@@ -43,7 +44,7 @@ export const defaultSettings: DasSettings = {
 	server: { args: ['${file}'] },
 	project: { file: '', scanWorkspace: false, roots: [], fileAccessRoots: {} },
 	hovers: { verbose: false },
-	inlayHints: { maxLength: 0 },
+	inlayHints: { maxLength: 0, showVoid: false },
 	policies: {
 		no_global_variables: false,
 		no_unused_block_arguments: false,

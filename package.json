@@ -321,6 +321,12 @@
 					"minimum": 0,
 					"markdownDescription": "Hide type inlay hints longer than this number of characters (0 - no limit). To truncate long hints instead of hiding them, use `editor.inlayHints.maximumLength`"
 				},
+				"dascript.inlayHints.showVoid": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": false,
+					"markdownDescription": "Show the `: void` hint for functions which don't return a value"
+				},
 				"dascript.debug.port": {
 					"scope": "resource",
 					"type": "integer",

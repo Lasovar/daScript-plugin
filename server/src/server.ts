@@ -1709,10 +1709,10 @@ connection.languages.inlayHint.on(async (inlayHintParams) => {
 						nextToken = fileData.tokens[idx + skip]
 					}
 				}
-				if (nextToken.kind != TokenKind.Typedecl || isRangeLengthZero(nextToken._range)) {
+				// typedecl of the inferred `void` has the range of the function name
+				if (nextToken.kind != TokenKind.Typedecl || isRangeLengthZero(nextToken._range) || isPositionLessOrEqual(nextToken._range.start, token._range.start)) {
 					const short = restoreTypeNames(tdkName(token.tdk), typeNames)
-					// nothing is returned, the hint is only noise
-					if (short === 'void')
+					if (short === 'void' && !settings.inlayHints?.showVoid)
 						continue
 					// addToken(short, token)
 					const position = closedBracketPos(doc, tokenRange.end)
