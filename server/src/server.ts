@@ -45,6 +45,7 @@ import { DasSettings, defaultSettings, documentSettings, mergePushedSettings, me
 import { findScope, findTypePosition } from './completionContext'
 import { PositionMapper } from './positionMapper'
 import { TypeNames, collectTypeNames, restoreTypeNames } from './typeNames'
+import { findMacroReference, findMacros } from './macros'
 import { Compiler, findProjectFile, getProjectModules, isProjectValid } from './projectFile'
 import { applyProject, findRequirePosition, getRequireItems } from './requireCompletion'
 import path = require('path')
@@ -1404,6 +1405,21 @@ connection.onReferences(async (referencesParams) => {
 	return result
 })
 
+/** Macros are expanded by the compiler, there are no tokens for them */
+function getMacroLocations(doc: TextDocument, fileData: FixedValidationResult, pos: Position, last: CallChain | undefined): Location[] {
+	const line = doc.getText(Range.create(Position.create(pos.line, 0), Position.create(pos.line + 1, 0)))
+	const ref = findMacroReference(line, pos.character)
+	if (!ref)
+		return []
+	// function or variable with the same name
+	if (ref.usages.includes('call') && last?.tokens.some(it => it.name === ref.name && it.declAt?.file))
+		return []
+	const res: Location[] = []
+	for (const st of findMacros(ref, fileData.completion))
+		addValidLocation(res, st)
+	return res
+}
+
 connection.onDefinition(async (declarationParams) => {
 	const doc = documents.get(declarationParams.textDocument.uri)
 	if (!doc)
@@ -1412,10 +1428,13 @@ connection.onDefinition(async (declarationParams) => {
 	if (!fileData)
 		return null
 	const callChain = findCallChain(doc, fileData, declarationParams.position, /*forAutocompletion*/false)
+	const last = callChain[callChain.length - 1]
+	const macros = getMacroLocations(doc, fileData, declarationParams.position, last)
+	if (macros.length > 0)
+		return macros
 	if (callChain.length === 0)
 		return null
 	const res: Location[] = []
-	const last = callChain[callChain.length - 1]
 	for (const tok of last.tokens) {
 		addValidLocation(res, tok.declAt)
 	}

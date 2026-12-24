@@ -433,6 +433,8 @@ export interface CompletionStruct extends CompletionAt {
     isGenerator: boolean
     templateKind?: string // variant or tuple, see typeNames.ts
     templateParams?: string[]
+    macroKind?: string // [call_macro(name="foo")] class Foo, see macros.ts
+    macroName?: string
     isAnnotation?: boolean // function/structure annotation, not a type
     gen: boolean
 }

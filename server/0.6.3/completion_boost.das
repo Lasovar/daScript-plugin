@@ -159,6 +159,8 @@ struct CompletionStruct : CompletionAt {
     @optional isGenerator : bool
     @optional templateKind : string // variant or tuple, [template_variant(T)] struct template Option
     @optional templateParams : array<string>
+    @optional macroKind : string // [call_macro(name="foo")] class Foo
+    @optional macroName : string
     @optional isAnnotation : bool // [annotation], can't be used as a type
     @optional gen : bool
 }
@@ -188,6 +190,15 @@ def parse_struct(var res : CompletionContext; s : Structure?) {
             st.templateKind = annName == "template_variant" ? "variant" : "tuple"
             for (arg in ann.arguments) {
                 st.templateParams |> push("{arg.name}")
+            }
+        }
+        if (annName == "contract" || annName |> ends_with("_macro")) {
+            st.macroKind = annName
+            st.macroName = st.name
+            for (arg in ann.arguments) {
+                if (arg.name == "name" && arg.basicType == Type.tString) {
+                    st.macroName = "{arg.sValue}"
+                }
             }
         }
     }
