@@ -45,6 +45,7 @@ import { DasSettings, defaultSettings, documentSettings, mergePushedSettings, me
 import { findScope, findTypePosition, tokenize } from './completionContext'
 import { PositionMapper, mapDeclaration } from './positionMapper'
 import { findTextDeclaration } from './declarations'
+import { KnownNames, SEMANTIC_TOKEN_TYPES, encodeSemanticTokens, getCompilerNames, getSemanticTokens } from './semanticTokens'
 import { TypeNames, collectTypeNames, restoreTypeNames } from './typeNames'
 import { findMacroReference, findMacros } from './macros'
 import { Compiler, findProjectFile, getProjectModules, isProjectValid } from './projectFile'
@@ -99,6 +100,7 @@ let workspaceFolders: WorkspaceFolder[] = []
 
 let hasConfigurationCapability = false
 let hasWorkspaceFolderCapability = false
+let hasSemanticTokensRefresh = false
 let hasDiagnosticRelatedInformationCapability = false
 
 
@@ -187,6 +189,7 @@ connection.onInitialize((params) => {
 	hasConfigurationCapability = !!(
 		capabilities.workspace && !!capabilities.workspace.configuration
 	)
+	hasSemanticTokensRefresh = !!capabilities.workspace?.semanticTokens?.refreshSupport
 	hasWorkspaceFolderCapability = !!(
 		capabilities.workspace && !!capabilities.workspace.workspaceFolders
 	)
@@ -213,6 +216,10 @@ connection.onInitialize((params) => {
 			},
 			documentFormattingProvider: true,
 			colorProvider: true,
+			semanticTokensProvider: {
+				legend: { tokenTypes: SEMANTIC_TOKEN_TYPES, tokenModifiers: [] },
+				full: true,
+			},
 			// documentHighlightProvider : true, // TODO: implement
 			// workspace: {
 			// fileOperations:{}
@@ -1569,6 +1576,25 @@ function findDefinitionByName(doc: TextDocument, view: FileView, position: Posit
 	}
 	return res.filter((it, idx) => res.findIndex(other => other.uri === it.uri && isRangeEqual(other.range, it.range)) === idx)
 }
+
+const compilerNames = new WeakMap<CompletionResult, KnownNames>()
+
+connection.languages.semanticTokens.on(async (params) => {
+	const doc = documents.get(params.textDocument.uri)
+	if (!doc)
+		return { data: [] }
+	const settings = await getDocumentSettings(doc.uri)
+	// don't wait for the compiler, colors are refreshed after it
+	const names: KnownNames[] = []
+	for (const completion of [validatingResults.get(doc.uri)?.completion, getGlobalCompletion()]) {
+		if (!completion)
+			continue
+		if (!compilerNames.has(completion))
+			compilerNames.set(completion, getCompilerNames(completion))
+		names.push(compilerNames.get(completion))
+	}
+	return { data: encodeSemanticTokens(getSemanticTokens(doc.getText(), settings.policies?.version_2_syntax ?? true, names)) }
+})
 
 connection.onDocumentSymbol(async (documentSymbolParams) => {
 	const fileData = await getDocumentDataFast(documentSymbolParams.textDocument.uri)
@@ -3500,6 +3526,8 @@ function storeValidationResult(settings: DasSettings, doc: TextDocument, res: Va
 	validatingResults.set(uri, fixedResults)
 
 	connection.languages.inlayHint.refresh()
+	if (hasSemanticTokensRefresh)
+		connection.languages.semanticTokens.refresh()
 }
 
 function collectDiagnostics(uri: string, ignoreUri: string): Array<Diagnostic> {
