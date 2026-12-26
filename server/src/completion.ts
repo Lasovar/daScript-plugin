@@ -198,11 +198,25 @@ export function typedeclAssignOperator(t: CompletionTypeDecl): string {
     return '='
 }
 
+const typeDeclIndexes = new WeakMap<CompletionTypeDecl[], { size: number, index: Map<string, CompletionTypeDecl> }>()
+
+function getTypeDeclIndex(cr: CompletionResult): Map<string, CompletionTypeDecl> {
+    const cached = typeDeclIndexes.get(cr.typeDecls)
+    if (cached?.size === cr.typeDecls.length)
+        return cached.index
+    const index = new Map<string, CompletionTypeDecl>()
+    for (const td of cr.typeDecls) {
+        if (!index.has(td.tdk))
+            index.set(td.tdk, td)
+    }
+    typeDeclIndexes.set(cr.typeDecls, { size: cr.typeDecls.length, index })
+    return index
+}
+
 export function findTypeDecl(tdk: string, cr: CompletionResult, cr2: CompletionResult): CompletionTypeDecl {
-    const cond = t => t.tdk === tdk
-    let res = cr.typeDecls.find(cond)
+    let res = getTypeDeclIndex(cr).get(tdk)
     if (!res && cr2)
-        res = cr2.typeDecls.find(cond)
+        res = getTypeDeclIndex(cr2).get(tdk)
     if (!res) {
         const en = findEnumTdk(tdk, cr, cr2)
         if (en != null) {
@@ -1083,6 +1097,7 @@ export interface FixedValidationResult extends ValidationResult {
     diagnostics: Map<string, Diagnostic[]>
     tokensText?: string // text of the version which tokens belong to, undefined if the file was never compiled
     typeNames?: TypeNames
+    current?: { tokens: DasToken[], text: string } // tokens of the last version when it has errors, some of them can be missing
 }
 
 export function posInRange(pos: Position, range: Range) {

@@ -35,6 +35,7 @@ struct CompletionResult {
 
 
 struct CompletionContext {
+    skip : bool // collect nothing
     typeDecls : table<uint64>
     result : CompletionResult
 }
@@ -60,6 +61,18 @@ def fill_at(var res : CompletionAt&; at : LineInfo) {
     res.column = at.column |> int()
     res.lineEnd = at.last_line |> int()
     res.columnEnd = at.last_column |> int()
+}
+
+
+// parts of an expression can be missing in the code with errors
+def describe_expr(expr : Expression?) : string {
+    var res = ""
+    try {
+        res = describe(expr)
+    } recover {
+        res = ""
+    }
+    return res
 }
 
 
@@ -103,7 +116,7 @@ def parse_enum(var res : CompletionContext; e : Enumeration?) {
     for (ef in e.list) {
         var ev <- CompletionEnumValue(name = "{ef.name}")
         ev |> fill_at(ef.at)
-        ev.value = ef.value |> describe()
+        ev.value = ef.value |> describe_expr()
         en.values |> emplace(ev)
     }
     res.result.enums |> emplace(en)
@@ -130,7 +143,7 @@ def parse_global(var res : CompletionContext; g : Variable?) {
     res |> parse_typedecl(gl.tdk, g._type, /*is_generic*/false)
     gl.gen = g.flags.generated
     if (g.init != null) {
-        gl.value = g.init |> describe()
+        gl.value = g.init |> describe_expr()
     }
     gl.isUnused = !g.flags.marked_used && g.isAccessUnused
     res.result.globals |> emplace(gl)
@@ -230,6 +243,9 @@ def private cleanupTDK(str : string) : string {
 }
 
 def TypeDeclKey(t : TypeDecl?) : string {
+    if (t == null) {// code with errors
+        return ""
+    }
     return t |> describe_typedecl(false, false, true) |> cleanupTDK()
 }
 
@@ -260,6 +276,9 @@ let skipTypeDescSize = fixed_array(Type.none, Type.autoinfer, Type.alias, Type.f
     Type.fakeContext, Type.alias, Type.typeDecl, Type.typeMacro, Type.option)
 
 def parse_typedecl(var res : CompletionContext; tdk : string; t : TypeDecl?; is_generic : bool) : void {
+    if (t == null || res.skip) {
+        return
+    }
     let tdkHash = hash(tdk)
     if (res.typeDecls.key_exists(tdkHash)) {
         return
@@ -445,7 +464,7 @@ def parse_function(var res : CompletionContext; f : Function?; cpp : string; is_
         }
         fa.alias = arg._aka |> string()
         if (arg.init != null) {
-            fa.value = arg.init |> describe()
+            fa.value = arg.init |> describe_expr()
         }
         fn.args |> emplace(fa)
     }

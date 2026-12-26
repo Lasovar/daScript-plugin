@@ -1,1 +1,1 @@
-{"root":["./src/completion.ts","./src/completioncontext.ts","./src/dassettings.ts","./src/macros.ts","./src/positionmapper.ts","./src/projectfile.ts","./src/requirecompletion.ts","./src/server.ts","./src/typenames.ts","./src/validatingqueue.ts"],"version":"5.9.3"}
+{"root":["./src/completion.ts","./src/completioncontext.ts","./src/dassettings.ts","./src/declarations.ts","./src/macros.ts","./src/positionmapper.ts","./src/projectfile.ts","./src/requirecompletion.ts","./src/server.ts","./src/typenames.ts","./src/validatingqueue.ts"],"version":"5.9.3"}

@@ -6,6 +6,7 @@ export interface CodeToken {
 	text: string
 	kind: 'id' | 'number' | 'string' | 'op'
 	line: number
+	column: number
 	indent: number // column of the first token in the line
 	first: boolean // first token in the line
 }
@@ -13,14 +14,17 @@ export interface CodeToken {
 /** Opens an interpolated expression inside a string: "{ */
 const INTERPOLATION = '"{'
 
-const MULTI_CHAR_OPS = ['<<=', '>>=', '&&=', '||=', '^^=', '::', '->', '<-', '<|', '|>', '=>', '@@', ':=', '<=', '==', '!=', '?.', '??', '&&', '||', '^^',
+const MULTI_CHAR_OPS = ['<<=', '>>=', '&&=', '||=', '^^=', '..', '::', '->', '<-', '<|', '|>', '=>', '@@', ':=', '<=', '==', '!=', '?.', '??', '&&', '||', '^^',
 	'+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '++', '--']
 
 const ID_START = /[A-Za-z_`]/
 const ID_PART = /[\w`]/
 
-/** Splits code to tokens. When the code ends inside of a string or a comment `inText` is true. */
-export function tokenize(code: string): { tokens: CodeToken[], inText: boolean } {
+/**
+ * Splits code to tokens. When the code ends inside of a string or a comment `inText` is true.
+ * `whole` - the text isn't cut at the cursor: keep tokens of closed interpolations, skip their formats and the text of reader macros.
+ */
+export function tokenize(code: string, whole = false): { tokens: CodeToken[], inText: boolean } {
 	const tokens: CodeToken[] = []
 	let pos = 0
 	let line = 0
@@ -31,7 +35,7 @@ export function tokenize(code: string): { tokens: CodeToken[], inText: boolean }
 	function push(text: string, kind: CodeToken['kind']) {
 		if (first)
 			indent = pos - lineStart
-		tokens.push({ text, kind, line, indent, first })
+		tokens.push({ text, kind, line, column: pos - lineStart, indent, first })
 		first = false
 		pos += text.length
 	}
@@ -62,14 +66,17 @@ export function tokenize(code: string): { tokens: CodeToken[], inText: boolean }
 			}
 			if (ch === '{') {
 				const start = tokens.length
-				tokens.push({ text: INTERPOLATION, kind: 'op', line, indent, first: false })
+				tokens.push({ text: INTERPOLATION, kind: 'op', line, column: pos - lineStart, indent, first: false })
 				pos++
 				if (readCode(true))
 					return true
 				if (pos >= code.length)
 					return false
 				// the interpolation is closed, it can't affect the code after it
-				tokens.length = start
+				if (whole)
+					tokens.push({ text: '}', kind: 'op', line, column: pos - lineStart, indent, first: false })
+				else
+					tokens.length = start
 			}
 			pos++
 		}
@@ -78,6 +85,7 @@ export function tokenize(code: string): { tokens: CodeToken[], inText: boolean }
 
 	function readCode(interpolation: boolean): boolean {
 		let depth = 0
+		let ternary = 0
 		while (pos < code.length) {
 			const ch = code[pos]
 			if (ch === '\n') {
@@ -116,6 +124,14 @@ export function tokenize(code: string): { tokens: CodeToken[], inText: boolean }
 				if (readString())
 					return true
 			}
+			else if (whole && ch === '%' && /^%[\w:]+~/.test(code.substring(pos, pos + 64))) {
+				// %regex~text%%
+				const end = code.indexOf('%%', pos + 1)
+				for (const last = end < 0 ? code.length : end + 2; pos < last; pos++) {
+					if (code[pos] === '\n')
+						newLine()
+				}
+			}
 			else if (ch === '\'' && /^'(\\.[^']*|[^'\\])'/.test(code.substring(pos, pos + 12)))
 				push(/^'(\\.[^']*|[^'\\])'/.exec(code.substring(pos, pos + 12))[0], 'number')
 			else if (ID_START.test(ch)) {
@@ -132,6 +148,20 @@ export function tokenize(code: string): { tokens: CodeToken[], inText: boolean }
 						depth++
 					else if (ch === '}' && depth-- === 0)
 						return false
+					if (whole) {
+						if (ch === '(' || ch === '[')
+							ternary -= 1000 // `:` in brackets isn't a format
+						else if (ch === ')' || ch === ']')
+							ternary += 1000
+						else if (ch === '?' && !['.', '?', '['].includes(code[pos + 1]))
+							ternary++
+						else if (ch === ':' && code[pos + 1] !== ':' && ternary-- === 0) {
+							// "{value:format}"
+							while (pos < code.length && code[pos] !== '}' && code[pos] !== '"' && code[pos] !== '\n')
+								pos++
+							continue
+						}
+					}
 				}
 				push(MULTI_CHAR_OPS.find(op => code.startsWith(op, pos)) ?? ch, 'op')
 			}
@@ -147,7 +177,7 @@ const OPEN_BRACKETS = ['(', '[', '{', INTERPOLATION]
 const CLOSE_BRACKETS = [')', ']', '}']
 
 /** Index of the bracket which is closed by tokens[close], -1 if there is no such bracket */
-function matchingBracket(tokens: CodeToken[], close: number): number {
+export function matchingBracket(tokens: CodeToken[], close: number): number {
 	let depth = 0
 	for (let i = close; i >= 0; i--) {
 		if (CLOSE_BRACKETS.includes(tokens[i].text))
@@ -159,7 +189,7 @@ function matchingBracket(tokens: CodeToken[], close: number): number {
 }
 
 /** Index of the nearest bracket which is still open before tokens[idx], -1 for the top level */
-function enclosingBracket(tokens: CodeToken[], idx: number): number {
+export function enclosingBracket(tokens: CodeToken[], idx: number): number {
 	for (let i = idx - 1; i >= 0; i--) {
 		if (CLOSE_BRACKETS.includes(tokens[i].text))
 			i = Math.max(0, matchingBracket(tokens, i))
@@ -319,7 +349,7 @@ function skipTypeBack(tokens: CodeToken[], end: number): number {
 }
 
 /** Is a type expected right after the first `end` tokens */
-function isTypeExpected(tokens: CodeToken[], end: number): boolean {
+export function isTypeExpected(tokens: CodeToken[], end: number): boolean {
 	if (end <= 0)
 		return false
 	const last = tokens[end - 1]
@@ -382,10 +412,13 @@ export function findTypePosition(textBefore: string): TypePosition | null {
 export interface ScopeVariable {
 	name: string
 	line: number
+	column: number
 	/** declared type, empty when it's inferred */
 	type: string
 	/** module level variable */
 	global: boolean
+	/** argument of a function or a block */
+	argument?: boolean
 }
 
 export interface CodeScope {
@@ -457,7 +490,7 @@ function readNames(tokens: CodeToken[], start: number, res: ScopeVariable[]): nu
 			if (tok.text === 'in')
 				break
 			if (!['var', 'let', 'inscope', 'aka', 'const'].includes(tok.text))
-				res.push({ name: tok.text, line: tok.line, type: '', global: false })
+				res.push({ name: tok.text, line: tok.line, column: tok.column, type: '', global: false })
 		}
 		else if (tok.text !== ',' && tok.text !== '(' && tok.text !== ')')
 			break
@@ -501,6 +534,7 @@ function readArguments(tokens: CodeToken[], open: number, close: number): ScopeV
 			names.forEach(it => it.type = type)
 			i = end
 		}
+		names.forEach(it => it.argument = true)
 		res.push(...names)
 		// default value
 		let depth = 0
@@ -518,18 +552,22 @@ function readArguments(tokens: CodeToken[], open: number, close: number): ScopeV
 	return res
 }
 
-/**
- * Finds variables visible at the end of `textBefore`.
- * Blocks are detected by brackets (gen2) or by brackets and indentation (gen1).
- */
-export function findScope(textBefore: string, defaultGen2: boolean): CodeScope {
-	const code = textBefore.replace(/[\w`]+$/, '')
-	const { tokens } = tokenize(code)
-	const gen2 = isGen2(tokens, defaultGen2)
-	// the cursor itself, it closes finished blocks in gen1
-	const lastLine = code.substring(code.lastIndexOf('\n') + 1)
-	tokens.push({ text: '', kind: 'op', line: 0, indent: lastLine.length, first: lastLine.trim().length === 0 })
+/** Variables around the current token */
+export interface ScopeView {
+	find(name: string): ScopeVariable | undefined
+	/** the token is directly in the body of a structure, a class, etc */
+	inStruct(): boolean
+	/** variables declared by the current step */
+	declared: ScopeVariable[]
+}
 
+/**
+ * Tracks variables in `tokens`, the last token has to be the empty one.
+ * Blocks are detected by brackets (gen2) or by brackets and indentation (gen1).
+ * `visit` is called for groups of tokens which are processed together.
+ */
+function walkScopes(tokens: CodeToken[], defaultGen2: boolean, visit?: (from: number, to: number, scope: ScopeView) => void): CodeScope {
+	const gen2 = isGen2(tokens, defaultGen2)
 	const newFrame = (bracket: string, indent: number, scope?: PendingScope): Frame =>
 		({ vars: [], ...scope, bracket, indent, exprVars: [], letVars: [] })
 	const frames: Frame[] = [newFrame('root', 0)]
@@ -569,7 +607,8 @@ export function findScope(textBefore: string, defaultGen2: boolean): CodeScope {
 		return i - 1
 	}
 
-	for (let i = 0; i < tokens.length; i++) {
+	/** processes the token, returns index of the last consumed one */
+	function step(i: number): number {
 		const tok = tokens[i]
 		const next = tokens[i + 1]
 		const inStatements = ['', 'root', '{'].includes(top().bracket)
@@ -599,8 +638,7 @@ export function findScope(textBefore: string, defaultGen2: boolean): CodeScope {
 				}
 			}
 			if (top().isLetBlock && (tok.kind === 'id' || tok.text === '(' || tok.text === '@')) {
-				i = readLet(i)
-				continue
+				return readLet(i)
 			}
 		}
 
@@ -688,10 +726,10 @@ export function findScope(textBefore: string, defaultGen2: boolean): CodeScope {
 					break
 				}
 			}
-			continue
+			return i
 		}
 		if (tok.kind !== 'id' || ['.', '?.', '->', '::'].includes(tokens[i - 1]?.text))
-			continue
+			return i
 
 		switch (tok.text) {
 			case 'def': {
@@ -703,7 +741,7 @@ export function findScope(textBefore: string, defaultGen2: boolean): CodeScope {
 				const owner = frames.slice().reverse().find(it => it.isStruct)
 				pending = { vars: [], isolated: true, methodOf: owner?.structName }
 				if (owner)
-					pending.vars.push({ name: 'self', line: tok.line, type: owner.structName, global: false })
+					pending.vars.push({ name: 'self', line: tok.line, column: tok.column, type: owner.structName, global: false })
 				if (tokens[open]?.text === '(') {
 					const close = closingBracket(tokens, open)
 					if (close < 0) {
@@ -758,6 +796,34 @@ export function findScope(textBefore: string, defaultGen2: boolean): CodeScope {
 				break
 			}
 		}
+		return i
+	}
+
+	let declared: ScopeVariable[] = []
+	const scope: ScopeView = {
+		find(name) {
+			for (let i = frames.length - 1; i >= 0; i--) {
+				for (const vars of [frames[i].exprVars, frames[i].vars]) {
+					for (let j = vars.length - 1; j >= 0; j--) {
+						if (vars[j].name === name)
+							return vars[j]
+					}
+				}
+				if (frames[i].isolated)
+					i = Math.min(i, 1) // only module level variables are visible
+			}
+			return undefined
+		},
+		inStruct: () => !!top().isStruct,
+		get declared() { return declared },
+	}
+	for (let i = 0; i < tokens.length; i++) {
+		const from = i
+		i = step(i)
+		if (visit) {
+			declared = i > from ? [...(pending?.vars ?? []), ...(top().forVars ?? []), ...top().letVars, ...top().vars] : []
+			visit(from, i, scope)
+		}
 	}
 
 	const visible = new Map<string, ScopeVariable>()
@@ -777,4 +843,26 @@ export function findScope(textBefore: string, defaultGen2: boolean): CodeScope {
 		hidden = hidden || !!frame.isolated
 	}
 	return { variables: [...visible.values()], className }
+}
+
+function endToken(line: number, indent: number, first: boolean): CodeToken {
+	return { text: '', kind: 'op', line, column: indent, indent, first }
+}
+
+/** Finds variables visible at the end of `textBefore` */
+export function findScope(textBefore: string, defaultGen2: boolean): CodeScope {
+	const code = textBefore.replace(/[\w`]+$/, '')
+	const { tokens } = tokenize(code)
+	// the cursor itself, it closes finished blocks in gen1
+	const lastLine = code.substring(code.lastIndexOf('\n') + 1)
+	tokens.push(endToken(0, lastLine.length, lastLine.trim().length === 0))
+	return walkScopes(tokens, defaultGen2)
+}
+
+/** Splits the whole text to tokens and calls `visit` for them, see walkScopes. The last token is the empty one. */
+export function visitScopes(text: string, defaultGen2: boolean, visit: (tokens: CodeToken[], from: number, to: number, scope: ScopeView) => void): CodeToken[] {
+	const { tokens } = tokenize(text, true)
+	tokens.push(endToken((tokens[tokens.length - 1]?.line ?? 0) + 1, 0, true))
+	walkScopes(tokens, defaultGen2, (from, to, scope) => visit(tokens, from, to, scope))
+	return tokens
 }
