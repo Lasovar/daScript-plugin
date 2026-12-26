@@ -1,5 +1,5 @@
 import { CompletionResult } from './completion'
-import { CodeToken, ScopeView, isArgumentsBracket, isTypeExpected, visitScopes } from './completionContext'
+import { CodeToken, ScopeVariable, ScopeView, isArgumentsBracket, isTypeExpected, visitScopes } from './completionContext'
 import { DECLARATIONS, MODIFIERS, SemanticType, Structure, findDeclarations, findStructure, isDeclaration } from './declarations'
 
 // Names are classified by the current text, so colors stay the same while the file has errors, in generics and in
@@ -9,11 +9,15 @@ import { DECLARATIONS, MODIFIERS, SemanticType, Structure, findDeclarations, fin
 export const SEMANTIC_TOKEN_TYPES: SemanticType[] = ['namespace', 'type', 'struct', 'class', 'enum', 'enumMember', 'parameter', 'variable', 'property',
 	'function', 'method', 'decorator']
 
+/** `global` - variables of modules, `variable.global` in themes */
+export const SEMANTIC_TOKEN_MODIFIERS = ['global']
+
 export interface SemanticToken {
 	line: number
 	column: number
 	length: number
 	type: SemanticType
+	global: boolean
 }
 
 /** What the names mean outside of functions */
@@ -112,7 +116,11 @@ function isAnnotationBracket(tokens: CodeToken[], structure: Structure, i: numbe
 	return (parent < 0 || structure.bodies.has(parent)) && (tokens[i].first || prev === ']' || prev === ';')
 }
 
-function classify(tokens: CodeToken[], i: number, scope: ScopeView, names: NameLayers, structure: Structure): SemanticType | null {
+function variableType(variable: ScopeVariable): SemanticType | 'global' {
+	return variable.argument ? 'parameter' : variable.global ? 'global' : 'variable'
+}
+
+function classify(tokens: CodeToken[], i: number, scope: ScopeView, names: NameLayers, structure: Structure): SemanticType | 'global' | null {
 	const tok = tokens[i]
 	const name = tok.text
 	const prev = tokens[i - 1]?.text ?? ''
@@ -142,7 +150,7 @@ function classify(tokens: CodeToken[], i: number, scope: ScopeView, names: NameL
 	// declarations
 	const variable = scope.declared.find(it => it.line === tok.line && it.column === tok.column)
 	if (variable)
-		return variable.argument ? 'parameter' : 'variable'
+		return variableType(variable)
 	let before = i - 1
 	while (MODIFIERS.has(tokens[before]?.text))
 		before--
@@ -181,13 +189,13 @@ function classify(tokens: CodeToken[], i: number, scope: ScopeView, names: NameL
 		const local = scope.find(name)
 		// a variable can have the name of a function: let count = count()
 		if (local && !(next === '(' && names.isFunction(name) && !/\b(block|function|lambda)\b/.test(local.type)))
-			return local.argument ? 'parameter' : 'variable'
+			return variableType(local)
 	}
 	const type = names.type(name)
 	if (type && !(next === '(' && names.isFunction(name) && !/^[A-Z]/.test(name)))
 		return type
 	if (names.isGlobal(name) && next !== '(')
-		return 'variable'
+		return 'global'
 	if (names.isField(name) && !names.isFunction(name) && prev !== '|>' && scope.find('self')) // `field` in a method is `self.field`
 		return 'property'
 	if (next === '(' || next === '<|' || next === '$' || prev === '|>' || prev === 'typeinfo' || names.isFunction(name))
@@ -218,7 +226,7 @@ export function getSemanticTokens(text: string, defaultGen2: boolean, compilerNa
 				? (KEYWORDS.has(tok.text) && !['/', '.'].includes(tokens[i - 1]?.text) ? null : 'namespace')
 				: classify(tokens, i, scope, names, structure)
 			if (type)
-				res.push({ line: tok.line, column: tok.column, length: tok.text.length, type })
+				res.push({ line: tok.line, column: tok.column, length: tok.text.length, type: type === 'global' ? 'variable' : type, global: type === 'global' })
 		}
 	})
 	return res
@@ -230,7 +238,7 @@ export function encodeSemanticTokens(tokens: SemanticToken[]): number[] {
 	let line = 0
 	let column = 0
 	for (const it of tokens) {
-		res.push(it.line - line, it.line === line ? it.column - column : it.column, it.length, SEMANTIC_TOKEN_TYPES.indexOf(it.type), 0)
+		res.push(it.line - line, it.line === line ? it.column - column : it.column, it.length, SEMANTIC_TOKEN_TYPES.indexOf(it.type), it.global ? 1 : 0)
 		line = it.line
 		column = it.column
 	}

@@ -45,7 +45,7 @@ import { DasSettings, defaultSettings, documentSettings, mergePushedSettings, me
 import { findScope, findTypePosition, tokenize } from './completionContext'
 import { PositionMapper, mapDeclaration } from './positionMapper'
 import { findTextDeclaration } from './declarations'
-import { KnownNames, SEMANTIC_TOKEN_TYPES, encodeSemanticTokens, getCompilerNames, getSemanticTokens } from './semanticTokens'
+import { KnownNames, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES, encodeSemanticTokens, getCompilerNames, getSemanticTokens } from './semanticTokens'
 import { TypeNames, collectTypeNames, restoreTypeNames } from './typeNames'
 import { findMacroReference, findMacros } from './macros'
 import { Compiler, findProjectFile, getProjectModules, isProjectValid } from './projectFile'
@@ -217,7 +217,7 @@ connection.onInitialize((params) => {
 			documentFormattingProvider: true,
 			colorProvider: true,
 			semanticTokensProvider: {
-				legend: { tokenTypes: SEMANTIC_TOKEN_TYPES, tokenModifiers: [] },
+				legend: { tokenTypes: SEMANTIC_TOKEN_TYPES, tokenModifiers: SEMANTIC_TOKEN_MODIFIERS },
 				full: true,
 			},
 			// documentHighlightProvider : true, // TODO: implement

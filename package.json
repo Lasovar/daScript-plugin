@@ -249,6 +249,12 @@
 				]
 			}
 		],
+		"semanticTokenModifiers": [
+			{
+				"id": "global",
+				"description": "Module level variable"
+			}
+		],
 		"configurationDefaults": {
 			"[dascript]": {
 				"editor.semanticHighlighting.enabled": true

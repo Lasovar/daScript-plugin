@@ -602,7 +602,9 @@ function walkScopes(tokens: CodeToken[], defaultGen2: boolean, visit?: (from: nu
 			i = end
 		}
 		const frame = top()
-		names.forEach(it => it.global = frames.length === 1)
+		// module level `let` can have a block: let { a = 1 }
+		const isGlobal = frames.every((it, idx) => idx === 0 || it.isLetBlock)
+		names.forEach(it => it.global = isGlobal)
 		frame.letVars.push(...names)
 		return i - 1
 	}
