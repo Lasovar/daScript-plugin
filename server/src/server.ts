@@ -42,8 +42,9 @@ import { ChildProcessWithoutNullStreams, spawn } from 'child_process'
 import { URI } from 'vscode-uri'
 import { AtToRange, AtToUri, BEFORE_ALL_SORT, BaseType, Brackets, CompletionAt, CompletionEnum, CompletionResult, CompletionStruct, DasToken, Delimiter, EXTENSION_FN_SORT, FIELD_SORT, FixedValidationResult, BUILTIN_SORT, CURRENT_MODULE_SORT, KEYWORD_SORT, LOCAL_SORT, REQUIRED_MODULE_SORT, moduleSort, ModuleRequirement, OPERATOR_SORT, PROPERTY_PREFIX, PROPERTY_SORT, TokenKind, ValidationResult, addUniqueLocation, addValidLocation, closedBracketPos, describeToken, enumDetail, enumDocs, enumValueDetail, enumValueDocs, findEnum, findFunction, findStruct, findTypeDecl, findTypeDef, findTypeDefNoMod, fixPropertyName, funcDetail, funcDocs, getParentStruct, globalDetail, globalDocs, isPositionLess, isPositionLessOrEqual, isRangeEqual, isRangeLengthZero, isRangeLess, isRangeZeroEmpty, isSpaceChar, isValidIdChar, isValidLocation, posInRange, primitiveBaseType, rangeCenter, rangeLength, tdkName, structDetail, structDocs, structFieldDetail, structFieldDocs, typeDeclCompletion, typeDeclDefinition, typeDeclDetail, typeDeclDocs, typeDeclFieldDetail, typeDeclIter, typedeclAssignOperator, typedefDetail, typedefDocs, CompletionTypeDef, CompletionFunction } from './completion'
 import { DasSettings, defaultSettings, documentSettings, mergePushedSettings, mergeSettings } from './dasSettings'
-import { findScope, findTypePosition } from './completionContext'
-import { PositionMapper } from './positionMapper'
+import { findScope, findTypePosition, tokenize } from './completionContext'
+import { PositionMapper, mapDeclaration } from './positionMapper'
+import { findTextDeclaration } from './declarations'
 import { TypeNames, collectTypeNames, restoreTypeNames } from './typeNames'
 import { findMacroReference, findMacros } from './macros'
 import { Compiler, findProjectFile, getProjectModules, isProjectValid } from './projectFile'
@@ -1327,6 +1328,62 @@ connection.onHover(async (textDocumentPosition) => {
 	return null
 })
 
+/** Data of some version of the file with positions of the current text */
+interface FileView {
+	data: FixedValidationResult
+	/** locations from `completion` belong to the version without errors */
+	mapper: PositionMapper | null
+}
+
+const viewsCache = new WeakMap<FixedValidationResult, { version: number, views: FileView[] }>()
+
+/**
+ * While the file has errors, tokens of its last version are incomplete and tokens of the version without errors are old.
+ * Returns both, newer first.
+ */
+function getFileViews(doc: TextDocument, fileData: FixedValidationResult): FileView[] {
+	const cached = viewsCache.get(fileData)
+	if (cached?.version === doc.version)
+		return cached.views
+	const text = doc.getText()
+	const completionMapper = fileData.tokensText !== undefined && fileData.tokensText !== text ? new PositionMapper(fileData.tokensText, text) : null
+	const createView = (tokens: DasToken[], mapper: PositionMapper | null): FileView => {
+		if (mapper)
+			tokens = tokens.map(it => moveToken(it, doc.uri, mapper)).filter(it => it !== null)
+		return { data: { ...fileData, tokens, errors: [] }, mapper: completionMapper }
+	}
+	const views: FileView[] = []
+	if (fileData.current)
+		views.push(createView(fileData.current.tokens, fileData.current.text !== text ? new PositionMapper(fileData.current.text, text) : null))
+	if (fileData.tokensText !== undefined || views.length === 0)
+		views.push(createView(fileData.tokens, completionMapper))
+	viewsCache.set(fileData, { version: doc.version, views })
+	return views
+}
+
+function moveToken(tok: DasToken, uri: string, mapper: PositionMapper): DasToken | null {
+	const range = tok._uri === uri ? mapper.map(tok._range)?.range : null
+	if (!range)
+		return null
+	const res = { ...tok, _range: range }
+	if (tok.declAt === tok)
+		res.declAt = res
+	else if (tok.declAt?._uri === uri) {
+		const declRange = mapDeclaration(mapper, tok.declAt._range)
+		res.declAt = { ...tok.declAt, _range: declRange ?? Range.create(0, 0, 0, 0), _uri: declRange ? uri : '' }
+	}
+	return res
+}
+
+/** Adds a location from `completion` of the view */
+function addDeclaration(res: Location[], at: CompletionAt, view: FileView): void {
+	if (at == null || !isValidLocation(at))
+		return
+	const range = view.mapper && at._uri === view.data.uri ? mapDeclaration(view.mapper, at._range) : at._range
+	if (range)
+		res.push(Location.create(at._uri, range))
+}
+
 connection.onTypeDefinition(async (typeDefinitionParams) => {
 	const doc = documents.get(typeDefinitionParams.textDocument.uri)
 	if (!doc)
@@ -1334,7 +1391,17 @@ connection.onTypeDefinition(async (typeDefinitionParams) => {
 	const fileData = await getDocumentDataFast(typeDefinitionParams.textDocument.uri)
 	if (!fileData)
 		return null
-	const callChain = findCallChain(doc, fileData, typeDefinitionParams.position, /*forAutocompletion*/false)
+	for (const view of getFileViews(doc, fileData)) {
+		const res = findTypeDefinition(doc, view, typeDefinitionParams.position)
+		if (res)
+			return res
+	}
+	return null
+})
+
+function findTypeDefinition(doc: TextDocument, view: FileView, position: Position): Location[] | null {
+	const fileData = view.data
+	const callChain = findCallChain(doc, fileData, position, /*forAutocompletion*/false)
 	if (callChain.length === 0)
 		return null
 	const last = callChain[callChain.length - 1]
@@ -1346,7 +1413,7 @@ connection.onTypeDefinition(async (typeDefinitionParams) => {
 		const td = findTypeDecl(resTdk, fileData.completion, globalCompletion)
 		if (td) {
 			const pos = typeDeclDefinition(td, fileData.completion, globalCompletion)
-			addValidLocation(res, pos)
+			addDeclaration(res, pos, view)
 		}
 	}
 
@@ -1356,7 +1423,7 @@ connection.onTypeDefinition(async (typeDefinitionParams) => {
 			continue
 		const tf = findTypeDef(resAlias.name, resAlias.mod, fileData.completion, globalCompletion)
 		if (tf) {
-			addValidLocation(res, tf)
+			addDeclaration(res, tf, view)
 		}
 	}
 
@@ -1366,12 +1433,12 @@ connection.onTypeDefinition(async (typeDefinitionParams) => {
 			const st = findStruct(tok.name, tok.mod, fileData.completion, globalCompletion)
 			if (st != null) {
 				const st2 = getParentStruct(st, fileData.completion, globalCompletion)
-				addValidLocation(res, st2)
+				addDeclaration(res, st2, view)
 			}
 		}
 	}
 	return res.length > 0 ? res : null
-})
+}
 
 connection.onReferences(async (referencesParams) => {
 	const fileData = await getDocumentDataFast(referencesParams.textDocument.uri)
@@ -1406,7 +1473,7 @@ connection.onReferences(async (referencesParams) => {
 })
 
 /** Macros are expanded by the compiler, there are no tokens for them */
-function getMacroLocations(doc: TextDocument, fileData: FixedValidationResult, pos: Position, last: CallChain | undefined): Location[] {
+function getMacroLocations(doc: TextDocument, view: FileView, pos: Position, last: CallChain | undefined): Location[] {
 	const line = doc.getText(Range.create(Position.create(pos.line, 0), Position.create(pos.line + 1, 0)))
 	const ref = findMacroReference(line, pos.character)
 	if (!ref)
@@ -1415,8 +1482,8 @@ function getMacroLocations(doc: TextDocument, fileData: FixedValidationResult, p
 	if (ref.usages.includes('call') && last?.tokens.some(it => it.name === ref.name && it.declAt?.file))
 		return []
 	const res: Location[] = []
-	for (const st of findMacros(ref, fileData.completion))
-		addValidLocation(res, st)
+	for (const st of findMacros(ref, view.data.completion))
+		addDeclaration(res, st, view)
 	return res
 }
 
@@ -1424,37 +1491,84 @@ connection.onDefinition(async (declarationParams) => {
 	const doc = documents.get(declarationParams.textDocument.uri)
 	if (!doc)
 		return null
+	const position = declarationParams.position
 	const fileData = await getDocumentDataFast(declarationParams.textDocument.uri)
-	if (!fileData)
-		return null
-	const callChain = findCallChain(doc, fileData, declarationParams.position, /*forAutocompletion*/false)
-	const last = callChain[callChain.length - 1]
-	const macros = getMacroLocations(doc, fileData, declarationParams.position, last)
-	if (macros.length > 0)
-		return macros
-	if (callChain.length === 0)
-		return null
-	const res: Location[] = []
-	for (const tok of last.tokens) {
-		addValidLocation(res, tok.declAt)
+	const settings = await getDocumentSettings(doc.uri)
+	const views = fileData ? getFileViews(doc, fileData) : []
+	const guesses: Location[][] = []
+	for (const view of views) {
+		const { locations, exact } = findDefinition(doc, view, position)
+		if (exact && locations.length > 0)
+			return locations
+		guesses.push(locations)
 	}
+	// the compiler doesn't know this name: the code is new, broken or never used
+	const text = findTextDeclaration(doc.getText(), position, settings.policies?.version_2_syntax ?? true)
+	const textLocations = text.ranges.map(it => Location.create(doc.uri, it))
+	if (text.exact)
+		guesses.unshift(textLocations)
+	else
+		guesses.push(textLocations)
+	return guesses.find(it => it.length > 0)
+		?? views.map(it => findDefinitionByName(doc, it, position)).find(it => it.length > 0)
+		?? null
+})
+
+/** `exact` - the compiler has a token at the position */
+function findDefinition(doc: TextDocument, view: FileView, position: Position): { locations: Location[], exact: boolean } {
+	const fileData = view.data
+	const callChain = findCallChain(doc, fileData, position, /*forAutocompletion*/false)
+	const last = callChain[callChain.length - 1]
+	const macros = getMacroLocations(doc, view, position, last)
+	if (macros.length > 0)
+		return { locations: macros, exact: true }
+	const res: Location[] = []
+	if (callChain.length === 0)
+		return { locations: res, exact: false }
+	const exact = last.tokens.some(it => it._uri === doc.uri && posInRange(position, it._range))
+	for (const tok of last.tokens)
+		addValidLocation(res, tok.declAt)
 	if (last.tokens.length === 0 && last.delimiter != Delimiter.Pipe && last.delimiter != Delimiter.ColonColon) {
 		const prev = callChain.length > 1 ? callChain[callChain.length - 2] : null
 		if (prev) {
 			const globalCompletion = getGlobalCompletion()
+			const types: Location[] = []
 			for (const tdk of prev.tdks) {
 				const typeDecl = findTypeDecl(tdk, fileData.completion, globalCompletion)
 				if (typeDecl) {
-					// TODO: find pos for field tdk.name
-					const pos = typeDeclDefinition(typeDecl, fileData.completion, globalCompletion)
-					addValidLocation(res, pos)
+					const st = typeDecl.structName ? findStruct(typeDecl.structName, typeDecl.mod, fileData.completion, globalCompletion) : null
+					addDeclaration(res, st?.fields.find(it => it.name === last.obj && !it._property), view)
+					addDeclaration(types, typeDeclDefinition(typeDecl, fileData.completion, globalCompletion), view)
 				}
 			}
+			if (res.length === 0)
+				res.push(...types)
 		}
 	}
+	return { locations: res, exact }
+}
 
-	return res.length > 0 ? res : null
-})
+/** Functions, types, etc of all visible modules */
+function findDefinitionByName(doc: TextDocument, view: FileView, position: Position): Location[] {
+	const line = doc.getText(Range.create(position.line, 0, position.line + 1, 0))
+	const start = position.character - /[\w`]*$/.exec(line.substring(0, position.character))[0].length
+	const name = /^[\w`]*/.exec(line.substring(start))[0]
+	const res: Location[] = []
+	if (!/^[A-Za-z_`]/.test(name) || tokenize(doc.getText(Range.create(0, 0, position.line, start))).inText)
+		return res
+	const mod = /([A-Za-z]\w*)::$/.exec(line.substring(0, start))?.[1]
+	const isField = /[.@]\s*$/.test(line.substring(0, start))
+	for (const completion of [view.data.completion, getGlobalCompletion()]) {
+		if (!completion)
+			continue
+		const lists = isField ? [completion.functions] : [completion.structs, completion.enums, completion.typeDefs, completion.functions, completion.globals]
+		for (const it of lists.flat()) {
+			if (it.name === name && (!mod || it.mod === mod) && it._range)
+				addDeclaration(res, it, view)
+		}
+	}
+	return res.filter((it, idx) => res.findIndex(other => other.uri === it.uri && isRangeEqual(other.range, it.range)) === idx)
+}
 
 connection.onDocumentSymbol(async (documentSymbolParams) => {
 	const fileData = await getDocumentDataFast(documentSymbolParams.textDocument.uri)
@@ -2336,6 +2450,9 @@ async function validateTextDocumentInternal(key: string, textDocument: TextDocum
 	}
 	if (extra.autoFormat)
 		args.push('--auto-format')
+	// types and modules of the last version without errors are kept
+	if (validatingResults.get(fileUri)?.tokensText !== undefined)
+		args.push('--short-errors')
 
 	console.log(`> validating ${fileUri} version ${fileVersion}`)
 	console.log('> cwd', cwd)
@@ -2384,8 +2501,8 @@ async function validateTextDocumentInternal(key: string, textDocument: TextDocum
 				return
 			}
 
-			// process was killed
-			if (exitCode === null) {
+			// process was killed. When it crashed itself, errors are already saved
+			if (exitCode === null && child.killed) {
 				console.log(`[PROCESS] Validation process for ${fileUri} was killed (exitCode: null), pid=${child.pid}`)
 				removeTempFiles()
 				resolve()
@@ -2540,16 +2657,255 @@ function baseTypeToCompletionItemKind(baseType: string) {
 	return CompletionItemKind.Struct
 }
 
+/** Fills positions of tokens and their declarations, tokens of other files are skipped */
+function processTokens(settings: DasSettings, doc: TextDocument, res: ValidationResult, globalCompletion: CompletionResult, filesCache: Map<string, string>, addUsedModule: (mod: string) => void): DasToken[] {
+	const uri = doc.uri
+	const filePath = URI.parse(uri).fsPath
+	const tokens = res.tokens
+	const processed: DasToken[] = []
+
+	let prevToken: DasToken = null
+	for (const token of tokens) {
+		if (token.mod === undefined)
+			token.mod = ""
+		if (token.name === undefined)
+			token.name = ""
+		if (token.value === undefined)
+			token.value = ""
+		if (token.alias === undefined)
+			token.alias = ""
+		if (token.parentTdk === undefined)
+			token.parentTdk = ""
+		if (token.isUnused === undefined)
+			token.isUnused = false
+		if (token.isConst === undefined)
+			token.isConst = false
+		token._uri = AtToUri(token, filePath, settings, workspaceFolders, res.dasRoot, filesCache)
+		if (token._uri != uri) // filter out tokens from other files
+			continue
+		addUsedModule(token.mod)
+		token._range = AtToRange(token)
+		token._originalText = doc.getText(token._range)
+		if (token.kind == TokenKind.Struct) {
+			token._range.start.character++ // magic number to fix column
+			token._originalText = doc.getText(token._range)
+		}
+		else if (token.kind == TokenKind.ExprField) {
+			if (token._originalText == '->') {
+				// convert foo|->|bar to foo->|bar|
+				token._range.start.character += 2
+				token._range.end.character += token.name.length
+				token._originalText = doc.getText(token._range)
+			}
+			else if (token.name == 'self' && rangeLength(token._range) < token.name.length) {
+				// skip autogenerated self-s
+				token.declAt.line = -1
+			}
+		}
+		else if (token.kind == TokenKind.Typedecl) {
+			if (prevToken && isRangeEqual(prevToken._range, token._range)) {
+				// skip autogenerated typedecl-s with the same range
+				token._range.start.character = token._range.end.character
+				token._originalText = ''
+				token.declAt.line = -1
+			}
+		}
+		// declAt is negative for tokens that are not declared in the source code
+		if (token.declAt.line !== undefined && token.declAt.line >= 0) {
+			token.declAt._range = AtToRange(token.declAt)
+			token.declAt._uri = AtToUri(token.declAt, filePath, settings, workspaceFolders, res.dasRoot, filesCache)
+		}
+		else {
+			token.declAt._range = Range.create(0, 0, 0, 0)
+			token.declAt._uri = ''
+		}
+		processed.push(token)
+		if (isRangeZeroEmpty(token.declAt._range)) {
+			// moved to validate_file.das
+			// if (token.kind == TokenKind.ExprAddr) {
+			// 	// function call
+			// 	const func = mergedCompletion.functions.find(f => f.name === token.name && f.mod === token.mod)
+			// 	if (func) {
+			// 		token.declAt = func
+			// 		addUsedModule(token.mod)
+			// 	}
+			// }
+			if (token.kind == TokenKind.Typedecl) {
+				if (!isRangeLengthZero(token._range)) {
+					const td = findTypeDecl(token.tdk, res.completion, globalCompletion)
+					if (td != null) {
+						addUsedModule(td.mod)
+						const td2 = typeDeclDefinition(td, res.completion, globalCompletion)
+						if (td2 != null) {
+							token.declAt = td2
+						}
+					}
+					if (isRangeZeroEmpty(token.declAt._range) && token.alias.length > 0) {
+						const td = findTypeDef(token.alias, token.mod, res.completion, globalCompletion)
+						if (td != null) {
+							addUsedModule(td.mod)
+							token.declAt = td
+						}
+					}
+				}
+			}
+			else if (token.kind == TokenKind.Struct || token.kind == TokenKind.Handle) {
+				const st = findStruct(token.name, token.mod, res.completion, globalCompletion)
+				if (st) {
+					addUsedModule(st.mod)
+					token.declAt = st
+				}
+			}
+			else if (token.kind == TokenKind.ExprConstEnumeration) {
+				const td = findTypeDecl(token.tdk, res.completion, globalCompletion)
+				if (td && td.enumName.length > 0) {
+					const en = findEnum(td.enumName, td.mod, res.completion, globalCompletion)
+					if (en) {
+						addUsedModule(en.mod)
+						for (const ev of en.values) {
+							const reqName = `${en.name} ${ev.name}`
+							if (token.name == reqName) {
+								token.declAt = ev
+								break
+							}
+						}
+						if (isRangeZeroEmpty(token.declAt._range))
+							token.declAt = en
+					}
+				}
+			} else if (token.kind == TokenKind.ExprMakeStruct) {
+				const td = findTypeDecl(token.tdk, res.completion, globalCompletion)
+				if (td) {
+					const st = findStruct(td.structName, td.mod, res.completion, globalCompletion)
+					if (st) {
+						addUsedModule(st.mod)
+						token.declAt = st
+					}
+				}
+			}
+			else if (token.kind == TokenKind.ExprConstBitfield) {
+				if (token.alias.length > 0) {
+					const td = findTypeDef(token.alias, token.mod, res.completion, globalCompletion)
+					if (td != null) {
+						addUsedModule(td.mod)
+						token.declAt = td
+					}
+				}
+			}
+		}
+		// if (isRangeZeroEmpty(token.declAt._range) && token.kind != TokenKind.Func && token.kind != TokenKind.ExprDebug) {
+		// 	if (token.tdk.length > 0) {
+		// 		const td = mergedCompletion.typeDecls.find(td => td.tdk === token.tdk)
+		// 		token.declAt = td
+		// 	}
+		// }
+		if (isRangeZeroEmpty(token.declAt._range) && token.parentTdk.length > 0) {
+			const parentTypeDecl = findTypeDecl(token.parentTdk, res.completion, globalCompletion)
+			if (parentTypeDecl) {
+				typeDeclIter(parentTypeDecl, res.completion, globalCompletion, (td, st, en, tf) => {
+					if (st) {
+						addUsedModule(st.mod)
+						const field = st.fields.find(f => f.name === token.name)
+						if (field) {
+							token.declAt = field._property ? (field._writeFn.decl ?? field._readFn.decl) : field
+						}
+					}
+					if (en) {
+						addUsedModule(en.mod)
+						const value = en.values.find(v => v.name === token.name)
+						if (value) {
+							token.declAt = value
+						}
+					}
+				})
+
+			}
+			if (isRangeZeroEmpty(token.declAt._range))
+				token.declAt = typeDeclDefinition(parentTypeDecl, res.completion, globalCompletion)
+		}
+
+		// mod usages data
+		if (token.kind == TokenKind.ExprCall || token.kind == TokenKind.ExprAddr) {
+			for (const fn of res.completion.functions) {
+				if (fn.name === token.name && fn.mod === token.mod) {
+					addUsedModule(fn.mod)
+					addUsedModule(fn.origMod)
+				}
+			}
+			if (globalCompletion) {
+				for (const fn of globalCompletion.functions) {
+					if (fn.name === token.name && fn.mod === token.mod) {
+						addUsedModule(fn.mod)
+						addUsedModule(fn.origMod)
+					}
+				}
+			}
+		}
+		//fallback to type decl
+		if (token.kind != TokenKind.Func && token.kind != TokenKind.ExprDebug && token.kind != TokenKind.ExprAddr && token.tdk.length > 0) {
+			const td = findTypeDecl(token.tdk, res.completion, globalCompletion)
+			if (td) {
+				addUsedModule(td.mod)
+			}
+		}
+
+		if (token.kind == TokenKind.ExprAssume)
+			token.declAt = token
+
+		prevToken = token
+	}
+
+	// labels are visible in the whole function
+	processed.forEach((token, idx) => {
+		if (token.kind != TokenKind.ExprGoto || token.name.length === 0 || !isRangeZeroEmpty(token.declAt._range))
+			return
+		for (const step of [-1, 1]) {
+			for (let i = idx + step; i >= 0 && i < processed.length && processed[i].kind != TokenKind.Func; i += step) {
+				if (processed[i].kind == TokenKind.ExprLabel && processed[i].name == token.name) {
+					token.declAt = processed[i]
+					return
+				}
+			}
+		}
+	})
+	return processed
+}
+
+/** Tokens of the version with errors. Types and modules are described only by the last version without them */
+function processCurrentTokens(settings: DasSettings, doc: TextDocument, res: ValidationResult, prev: FixedValidationResult, filesCache: Map<string, string>): DasToken[] {
+	const own = new Set<CompletionAt>(res.tokens)
+	res.tokens.forEach(it => own.add(it.declAt))
+	const globalCompletion = validatingResults.get(globalCompletionFile.uri)?.completion ?? null
+	const tokens = processTokens(settings, doc, { ...res, completion: prev.completion }, globalCompletion, filesCache, () => { })
+	const text = doc.getText()
+	if (text === prev.tokensText)
+		return tokens
+	const mapper = new PositionMapper(prev.tokensText, text)
+	for (const tok of tokens) {
+		if (tok.declAt._uri !== doc.uri || own.has(tok.declAt))
+			continue
+		const range = mapDeclaration(mapper, tok.declAt._range)
+		tok.declAt = { ...tok.declAt, _range: range ?? Range.create(0, 0, 0, 0), _uri: range ? doc.uri : '' }
+	}
+	return tokens
+}
+
 function storeValidationResult(settings: DasSettings, doc: TextDocument, res: ValidationResult, diagnostics: Map<string, Diagnostic[]> = new Map()) {
 	const uri = doc.uri
 	const fileVersion = doc.version
 	const filePath = URI.parse(doc.uri).fsPath
 	console.log('storeValidationResult', uri, 'version', fileVersion)
 	const fixedResults: FixedValidationResult = { ...res, uri: uri, completionItems: [], fileVersion: fileVersion, filesCache: new Map(), diagnostics }
-	if (res.errors.length > 0 && validatingResults.has(uri)) {
+	const lastResult = validatingResults.get(uri)
+	if (res.errors.length > 0 && lastResult && (lastResult.tokensText !== undefined || res.tokens.length === 0)) {
 		// keep previous completion items
-		const prev = validatingResults.get(uri)
-
+		const prev = lastResult
+		if (prev.tokensText === undefined)
+			fixedResults.current = prev.current
+		else if (res.tokens.length > 0)
+			fixedResults.current = { tokens: processCurrentTokens(settings, doc, res, prev, fixedResults.filesCache), text: doc.getText() }
+		fixedResults.requirements = []
+		fixedResults.builtinMods = []
 		fixedResults.completion = prev.completion
 		fixedResults.completionItems = prev.completionItems
 		fixedResults.tokens = prev.tokens
@@ -2848,241 +3204,7 @@ function storeValidationResult(settings: DasSettings, doc: TextDocument, res: Va
 			}
 		}
 
-		const tokens = fixedResults.tokens
-		fixedResults.tokens = []
-
-		let tokenIdx = -1
-		let prevToken: DasToken = null
-		for (const token of tokens) {
-			tokenIdx++
-			if (token.mod === undefined)
-				token.mod = ""
-			if (token.name === undefined)
-				token.name = ""
-			if (token.value === undefined)
-				token.value = ""
-			if (token.alias === undefined)
-				token.alias = ""
-			if (token.parentTdk === undefined)
-				token.parentTdk = ""
-			if (token.isUnused === undefined)
-				token.isUnused = false
-			if (token.isConst === undefined)
-				token.isConst = false
-			token._uri = AtToUri(token, filePath, settings, workspaceFolders, res.dasRoot, fixedResults.filesCache)
-			if (token._uri != uri) // filter out tokens from other files
-				continue
-			addUsedModule(token.mod)
-			token._range = AtToRange(token)
-			token._originalText = doc.getText(token._range)
-			if (token.kind == TokenKind.Struct) {
-				token._range.start.character++ // magic number to fix column
-				token._originalText = doc.getText(token._range)
-			}
-			else if (token.kind == TokenKind.ExprField) {
-				if (token._originalText == '->') {
-					// convert foo|->|bar to foo->|bar|
-					token._range.start.character += 2
-					token._range.end.character += token.name.length
-					token._originalText = doc.getText(token._range)
-				}
-				else if (token.name == 'self' && rangeLength(token._range) < token.name.length) {
-					// skip autogenerated self-s
-					token.declAt.line = -1
-				}
-			}
-			else if (token.kind == TokenKind.Typedecl) {
-				if (prevToken && isRangeEqual(prevToken._range, token._range)) {
-					// skip autogenerated typedecl-s with the same range
-					token._range.start.character = token._range.end.character
-					token._originalText = ''
-					token.declAt.line = -1
-				}
-			}
-			// declAt is negative for tokens that are not declared in the source code
-			if (token.declAt.line !== undefined && token.declAt.line >= 0) {
-				token.declAt._range = AtToRange(token.declAt)
-				token.declAt._uri = AtToUri(token.declAt, filePath, settings, workspaceFolders, res.dasRoot, fixedResults.filesCache)
-			}
-			else {
-				token.declAt._range = Range.create(0, 0, 0, 0)
-				token.declAt._uri = ''
-			}
-			fixedResults.tokens.push(token)
-			if (isRangeZeroEmpty(token.declAt._range)) {
-				// moved to validate_file.das
-				// if (token.kind == TokenKind.ExprAddr) {
-				// 	// function call
-				// 	const func = mergedCompletion.functions.find(f => f.name === token.name && f.mod === token.mod)
-				// 	if (func) {
-				// 		token.declAt = func
-				// 		addUsedModule(token.mod)
-				// 	}
-				// }
-				if (token.kind == TokenKind.Typedecl) {
-					if (!isRangeLengthZero(token._range)) {
-						const td = findTypeDecl(token.tdk, res.completion, globalCompletion)
-						if (td != null) {
-							addUsedModule(td.mod)
-							const td2 = typeDeclDefinition(td, res.completion, globalCompletion)
-							if (td2 != null) {
-								token.declAt = td2
-							}
-						}
-						if (isRangeZeroEmpty(token.declAt._range) && token.alias.length > 0) {
-							const td = findTypeDef(token.alias, token.mod, res.completion, globalCompletion)
-							if (td != null) {
-								addUsedModule(td.mod)
-								token.declAt = td
-							}
-						}
-					}
-				}
-				else if (token.kind == TokenKind.Struct || token.kind == TokenKind.Handle) {
-					const st = findStruct(token.name, token.mod, res.completion, globalCompletion)
-					if (st) {
-						addUsedModule(st.mod)
-						token.declAt = st
-					}
-				}
-				else if (token.kind == TokenKind.ExprConstEnumeration) {
-					const td = findTypeDecl(token.tdk, res.completion, globalCompletion)
-					if (td && td.enumName.length > 0) {
-						const en = findEnum(td.enumName, td.mod, res.completion, globalCompletion)
-						if (en) {
-							addUsedModule(en.mod)
-							for (const ev of en.values) {
-								const reqName = `${en.name} ${ev.name}`
-								if (token.name == reqName) {
-									token.declAt = ev
-									break
-								}
-							}
-							if (isRangeZeroEmpty(token.declAt._range))
-								token.declAt = en
-						}
-					}
-				} else if (token.kind == TokenKind.ExprMakeStruct) {
-					const td = findTypeDecl(token.tdk, res.completion, globalCompletion)
-					if (td) {
-						const st = findStruct(td.structName, td.mod, res.completion, globalCompletion)
-						if (st) {
-							addUsedModule(st.mod)
-							token.declAt = st
-						}
-					}
-				}
-				else if (token.kind == TokenKind.ExprConstBitfield) {
-					if (token.alias.length > 0) {
-						const td = findTypeDef(token.alias, token.mod, res.completion, globalCompletion)
-						if (td != null) {
-							addUsedModule(td.mod)
-							token.declAt = td
-						}
-					}
-				}
-			}
-			// if (isRangeZeroEmpty(token.declAt._range) && token.kind != TokenKind.Func && token.kind != TokenKind.ExprDebug) {
-			// 	if (token.tdk.length > 0) {
-			// 		const td = mergedCompletion.typeDecls.find(td => td.tdk === token.tdk)
-			// 		token.declAt = td
-			// 	}
-			// }
-			if (isRangeZeroEmpty(token.declAt._range) && token.parentTdk.length > 0) {
-				const parentTypeDecl = findTypeDecl(token.parentTdk, res.completion, globalCompletion)
-				if (parentTypeDecl) {
-					typeDeclIter(parentTypeDecl, res.completion, globalCompletion, (td, st, en, tf) => {
-						if (st) {
-							addUsedModule(st.mod)
-							const field = st.fields.find(f => f.name === token.name)
-							if (field) {
-								token.declAt = field._property ? (field._writeFn.decl ?? field._readFn.decl) : field
-							}
-						}
-						if (en) {
-							addUsedModule(en.mod)
-							const value = en.values.find(v => v.name === token.name)
-							if (value) {
-								token.declAt = value
-							}
-						}
-					})
-
-				}
-				if (isRangeZeroEmpty(token.declAt._range))
-					token.declAt = typeDeclDefinition(parentTypeDecl, res.completion, globalCompletion)
-			}
-
-			for (const token of fixedResults.tokens) {
-				if (token._uri != uri)
-					continue
-				if (!isRangeZeroEmpty(token.declAt._range))
-					continue
-
-				if (token.kind == TokenKind.ExprGoto) {
-					const label = token.name
-					if (label.length > 0) {
-						let found = false
-						let prevIdx = tokenIdx - 1
-						while (prevIdx >= 0) {
-							const prevToken = tokens[prevIdx]
-							if (prevToken.kind == TokenKind.ExprLabel && prevToken.name == label && prevToken._uri == uri) {
-								token.declAt = prevToken
-								found = true
-								break
-							}
-							if (prevToken.kind == TokenKind.Func)
-								break
-							prevIdx--
-						}
-						if (!found) {
-							let nextIdx = tokenIdx + 1
-							while (nextIdx < tokens.length) {
-								const nextToken = tokens[nextIdx]
-								if (nextToken.kind == TokenKind.ExprLabel && nextToken.name == label && nextToken._uri == uri) {
-									token.declAt = nextToken
-									found = true
-									break
-								}
-								if (nextToken.kind == TokenKind.Func)
-									break
-								nextIdx++
-							}
-						}
-					}
-				}
-			}
-
-			// mod usages data
-			if (token.kind == TokenKind.ExprCall || token.kind == TokenKind.ExprAddr) {
-				for (const fn of fixedResults.completion.functions) {
-					if (fn.name === token.name && fn.mod === token.mod) {
-						addUsedModule(fn.mod)
-						addUsedModule(fn.origMod)
-					}
-				}
-				if (globalCompletion) {
-					for (const fn of globalCompletion.functions) {
-						if (fn.name === token.name && fn.mod === token.mod) {
-							addUsedModule(fn.mod)
-							addUsedModule(fn.origMod)
-						}
-					}
-				}
-			}
-			//fallback to type decl
-			if (token.kind != TokenKind.Func && token.kind != TokenKind.ExprDebug && token.kind != TokenKind.ExprAddr && token.tdk.length > 0) {
-				const td = findTypeDecl(token.tdk, res.completion, globalCompletion)
-				if (td) {
-					addUsedModule(td.mod)
-				}
-			}
-
-			if (token.kind == TokenKind.ExprAssume)
-				token.declAt = token
-
-			prevToken = token
-		}
+		fixedResults.tokens = processTokens(settings, doc, res, globalCompletion, fixedResults.filesCache, addUsedModule)
 
 		for (const f of fixedResults.completion.functions) {
 			if (isCompletableName(f.name)) {
@@ -3246,7 +3368,7 @@ function storeValidationResult(settings: DasSettings, doc: TextDocument, res: Va
 		}
 
 		for (const req of fixedResults.requirements) {
-			if (!req._used && !req.isPublic) {
+			if (!req._used && !req.isPublic && res.errors.length === 0) {
 				if (!diagnostics.has(uri))
 					diagnostics.set(uri, [])
 				const data: DiagnosticsAction = {
@@ -3360,6 +3482,9 @@ function storeValidationResult(settings: DasSettings, doc: TextDocument, res: Va
 			}
 		}
 	}
+
+	if (res.errors.length > 0 && fixedResults.tokensText === undefined && !fixedResults.current && fixedResults.tokens.length > 0)
+		fixedResults.current = { tokens: fixedResults.tokens, text: doc.getText() }
 
 	const prev = validatingResults.get(uri)
 	if (prev != null) {

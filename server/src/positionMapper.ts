@@ -15,6 +15,11 @@ export class PositionMapper {
 		this.lines = matchLines(this.oldLines, this.newLines)
 	}
 
+	/** Line in the current text, -1 if it was removed */
+	mapLine(line: number): number {
+		return this.lines[line] ?? -1
+	}
+
 	/** Returns null if the text in the range was changed. `edited` - something else in the line was changed */
 	map(range: Range): { range: Range, edited: boolean } | null {
 		if (range.start.line !== range.end.line)
@@ -48,6 +53,20 @@ export class PositionMapper {
 			return null
 		return { range: Range.create(Position.create(line, start + shift), Position.create(line, end + shift)), edited: true }
 	}
+}
+
+/** Moves a declaration, its text could be changed: it's enough to find the place */
+export function mapDeclaration(mapper: PositionMapper, range: Range): Range | null {
+	const mapped = mapper.map(range)?.range
+	if (mapped)
+		return mapped
+	const start = mapper.mapLine(range.start.line)
+	const end = mapper.mapLine(range.end.line)
+	if (start < 0)
+		return null
+	if (range.start.line === range.end.line || end < start)
+		return Range.create(start, 0, start, 1)
+	return Range.create(start, range.start.character, end, range.end.character)
 }
 
 function matchLines(a: string[], b: string[]): number[] {

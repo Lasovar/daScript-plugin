@@ -44,6 +44,7 @@ struct ValidateConfig {
     maxInferPasses : int
     globalCompletion : bool
     autoFormat : bool
+    shortErrors : bool // only tokens for the code with errors, without types and modules
 
     fileAccessRoots : table<string; string>
 }
@@ -93,13 +94,17 @@ def main() : int {
     config.maxInferPasses = args |> arg_value("--max-infer-passes", 50)
     config.globalCompletion = args |> has_value("--global-completion")
     config.autoFormat = args |> has_value("--auto-format")
+    config.shortErrors = args |> has_value("--short-errors")
 
     var res : ValidationResult
     res |> compile(config)
-    res.dasRoot = get_das_root()
+    return res |> save_result(config) ? 0 : 1
+}
 
+def save_result(var res : ValidationResult; config : ValidateConfig) : bool {
+    res.dasRoot = get_das_root()
     let textRes = config.autoFormat ? res.autoFormat : res |> to_json()
-    var exitCode = 0
+    var saved = true
 
     if (WRITE_RESULT_TO_FILE) {
         mkdir("results")
@@ -107,7 +112,7 @@ def main() : int {
         fopen("results/{fileName}.json", "w") $(f) {
             if (f == null) {
                 error("unable to open file 'results/{fileName}.json'\n")
-                exitCode = 1
+                saved = false
                 return
             }
             f |> fwrite(textRes)
@@ -118,13 +123,13 @@ def main() : int {
         fopen(config.resultFile, "w") $(f) {
             if (f == null) {
                 error("unable to open file '{config.resultFile}'\n")
-                exitCode = 1
+                saved = false
                 return
             }
             f |> fwrite(textRes)
         }
     }
-    return exitCode
+    return saved
 }
 
 
@@ -172,6 +177,110 @@ struct ErrorData {
     message : string
 }
 
+def collect_program(var res : ValidationResult; program : ProgramPtr; config : ValidateConfig) {
+    var inscope completion <- CompletionContext()
+    completion.skip = config.shortErrors && !empty(res.errors)
+
+    var allDeps : table<uint64>
+
+    program |> for_each_require_declaration() $(mod, name, file, isPublic, at) {
+        var modReq <- ModuleRequirement(
+            mod = mod != null ? "{mod.name}" : "",
+            req = "{name}",
+            isPublic = isPublic
+        )
+        allDeps |> insert(intptr(mod))
+        modReq |> fill_at(at)
+        modReq.file = "{file}"
+        if (mod != null) {
+            var allMods : table<uint64>
+            var mods : array<tuple<mod : Module?; depth : int>>
+            allMods |> insert(intptr(mod))
+            mods |> push((mod = mod, depth = 0))  // root dep is public for local module
+            while (length(mods) > 0) {
+                var mod2 = mods |> back()
+                mods |> pop()
+                mod2.mod |> module_for_each_dependency() $(dep, isPublic2) {
+                    return if (!isPublic2 || dep == null)
+
+                    modReq.dependencies |> emplace(ModDeps(mod = "{dep.name}", depth = mod2.depth + 1))
+                    allDeps |> insert(intptr(dep))
+                    if (!allMods |> key_exists(intptr(dep))) {
+                        mods |> push((mod = dep, depth = mod2.depth + 1))
+                        allMods |> insert(intptr(dep))
+                    }
+                }
+            }
+        }
+
+        res.requirements |> emplace(modReq)
+    }
+
+    allDeps |> insert(intptr(program |> get_this_module()))
+
+    // if config.globalCompletion
+    // if true
+    //     program_for_each_registered_module() <| $(mod)
+    //         res.allMods |> push("{mod.name}")
+    //         if !is_builtin(mod)
+    //             return
+    //         if key_exists(processed, "{mod.name}")
+    //             return
+    //         completion |> parse_module(mod)
+    //         processed |> insert("{mod.name}")
+
+    // else
+
+    program_for_each_registered_module() $(mod) {
+        if (mod |> is_builtin()) {
+            res.builtinMods |> push("{mod.name}")
+        }
+    }
+
+    var processed : table<string>
+    if (!completion.skip) {
+        program |> get_ptr() |> for_each_module() $(mod) {
+            // res.progMods |> push("{mod.name}")
+            // global completion now contains only $(builtin) module
+            if (config.globalCompletion && mod.name != "$") {
+                return
+            }
+            if (!config.globalCompletion && (!key_exists(allDeps, intptr(mod)) || mod.name == "$")) {
+                return
+            }
+            if (key_exists(processed, "{mod.name}")) {
+                return
+            }
+            completion |> parse_module(mod)
+            processed |> insert("{mod.name}")
+        }
+    }
+
+    // res.processedMods <- [for it in keys(processed); it]
+
+    var visitor <- new AstData()
+    visitor.res = unsafe(addr(res))
+    visitor.completion = unsafe(addr(completion))
+    try {
+        make_visitor(*visitor) $(adapter) {
+            if (completion.skip) {
+                visit(program, adapter) // the file itself
+            } else {
+                visit_modules(program, adapter)
+            }
+        }
+    } recover {
+        if (empty(res.errors)) {
+            res.errors |> emplace(DasError(what = "failed to compile: {this_context().exception}", file = config.file))
+        }
+    }
+    unsafe {
+        delete visitor
+    }
+
+    res.completion <- completion.result
+}
+
 def compile(var res : ValidationResult; config : ValidateConfig) {
 
     fopen(config.file, "rb") $(fr) {
@@ -212,99 +321,6 @@ def compile(var res : ValidationResult; config : ValidateConfig) {
                     compile_file(config.originalFile, access, unsafe(addr(mg)), cp) $(ok, program, error) {
 
 
-                        if (ok && program != null) {
-                            var inscope completion <- CompletionContext()
-
-                            var allDeps : table<uint64>
-
-                            program |> for_each_require_declaration() $(mod, name, file, isPublic, at) {
-                                var modReq <- ModuleRequirement(
-                                    mod = mod != null ? "{mod.name}" : "",
-                                    req = "{name}",
-                                    isPublic = isPublic
-                                )
-                                allDeps |> insert(intptr(mod))
-                                modReq |> fill_at(at)
-                                modReq.file = "{file}"
-                                if (mod != null) {
-                                    var allMods : table<uint64>
-                                    var mods : array<tuple<mod : Module?; depth : int>>
-                                    allMods |> insert(intptr(mod))
-                                    mods |> push((mod = mod, depth = 0))  // root dep is public for local module
-                                    while (length(mods) > 0) {
-                                        var mod2 = mods |> back()
-                                        mods |> pop()
-                                        mod2.mod |> module_for_each_dependency() $(dep, isPublic2) {
-                                            return if (!isPublic2 || dep == null)
-
-                                            modReq.dependencies |> emplace(ModDeps(mod = "{dep.name}", depth = mod2.depth + 1))
-                                            allDeps |> insert(intptr(dep))
-                                            if (!allMods |> key_exists(intptr(dep))) {
-                                                mods |> push((mod = dep, depth = mod2.depth + 1))
-                                                allMods |> insert(intptr(dep))
-                                            }
-                                        }
-                                    }
-                                }
-
-                                res.requirements |> emplace(modReq)
-                            }
-
-                            allDeps |> insert(intptr(program |> get_this_module()))
-
-                            // if config.globalCompletion
-                            // if true
-                            //     program_for_each_registered_module() <| $(mod)
-                            //         res.allMods |> push("{mod.name}")
-                            //         if !is_builtin(mod)
-                            //             return
-                            //         if key_exists(processed, "{mod.name}")
-                            //             return
-                            //         completion |> parse_module(mod)
-                            //         processed |> insert("{mod.name}")
-
-                            // else
-
-                            program_for_each_registered_module() $(mod) {
-                                if (mod |> is_builtin()) {
-                                    res.builtinMods |> push("{mod.name}")
-                                }
-                            }
-
-                            var processed : table<string>
-                            if (true) {
-                                program |> get_ptr() |> for_each_module() $(mod) {
-                                    // res.progMods |> push("{mod.name}")
-                                    // global completion now contains only $(builtin) module
-                                    if (config.globalCompletion && mod.name != "$") {
-                                        return
-                                    }
-                                    if (!config.globalCompletion && (!key_exists(allDeps, intptr(mod)) || mod.name == "$")) {
-                                        return
-                                    }
-                                    if (key_exists(processed, "{mod.name}")) {
-                                        return
-                                    }
-                                    completion |> parse_module(mod)
-                                    processed |> insert("{mod.name}")
-                                }
-                            }
-
-                            // res.processedMods <- [for it in keys(processed); it]
-
-                            var visitor <- new AstData()
-                            visitor.res = unsafe(addr(res))
-                            visitor.completion = unsafe(addr(completion))
-                            make_visitor(*visitor) $(adapter) {
-                                visit_modules(program, adapter)
-                            }
-                            unsafe {
-                                delete visitor
-                            }
-
-                            res.completion <- completion.result
-                        }
-
                         if (program == null) {
                             res.errors |> emplace(DasError(what = "{error}", file = config.file))
                             return
@@ -322,10 +338,18 @@ def compile(var res : ValidationResult; config : ValidateConfig) {
                                 columnEnd = err.at.last_column |> int(),
                                 cerr = int(err.cerr)))
                         }
+
+                        // the program with errors is incomplete, the process can crash on it. Keep errors for this case
+                        if (!ok) {
+                            res |> save_result(config)
+                        }
+                        res |> collect_program(program, config)
                     }
                 } recover {
-                    let msg = empty(this_context().exception) ? "failed to compile" : "failed to compile: {this_context().exception}"
-                    res.errors |> emplace(DasError(what = msg, file = config.file))
+                    if (empty(res.errors)) {
+                        let msg = empty(this_context().exception) ? "failed to compile" : "failed to compile: {this_context().exception}"
+                        res.errors |> emplace(DasError(what = msg, file = config.file))
+                    }
                 }
             }
         }
@@ -447,7 +471,7 @@ class AstData : AstVisitor {
         var token <- DasToken()
         token.kind = "fieldDecl"
         token.name = "{decl.name}"
-        token.value = decl.value |> describe()
+        token.value = decl.value |> describe_expr()
         token.tdk = TypeDeclKey(decl.value._type)
         token.parentTdk = TypeDeclKey(expr._type)
         // token.isConst = decl.flags.
@@ -569,7 +593,7 @@ class AstData : AstVisitor {
             let lbl = expr as ExprLabel
             token.name = "{lbl.labelName}"
         } else {
-            token.name = expr |> describe()
+            token.name = expr |> describe_expr()
         }
         res.tokens |> emplace(token)
     }
@@ -611,7 +635,7 @@ class AstData : AstVisitor {
                     *completion |> parse_typedecl(atdk, a._type, false)
                 }
                 if (a.init != null) {
-                    token.value += " = {a.init |> describe()}"
+                    token.value += " = {a.init |> describe_expr()}"
                 }
             }
             token.value += ")"
@@ -646,7 +670,7 @@ class AstData : AstVisitor {
             }
             token |> fill_at(v.at)
             if (v.init != null) {
-                token.value = v.init |> describe()
+                token.value = v.init |> describe_expr()
             }
             token.mod = v._module != null ? "{v._module.name}" : ""
             token.isUnused = !v.flags.marked_used && v.isAccessUnused
@@ -668,7 +692,7 @@ class AstData : AstVisitor {
         *completion |> parse_typedecl(token.tdk, svar._type, false)
         token |> fill_at(svar.at)
         if (svar.init != null) {
-            token.value = svar.init |> describe()
+            token.value = svar.init |> describe_expr()
         }
         token.mod = svar._module != null ? "{svar._module.name}" : ""
         token.isUnused = !svar.flags.marked_used && svar.isAccessUnused
@@ -691,7 +715,7 @@ class AstData : AstVisitor {
             token.mod = funcModule
         }
         if (expr.variable.init != null) {
-            token.value = expr.variable.init |> describe()
+            token.value = expr.variable.init |> describe_expr()
         }
         if (expr.variable._type != null) {
             token.tdk = TypeDeclKey(expr.variable._type)
@@ -765,7 +789,7 @@ class AstData : AstVisitor {
                 *completion |> parse_typedecl(atdk, a._type, genericFunc)
             }
             if (a.init != null) {
-                token.value += " = {a.init |> describe()}"
+                token.value += " = {a.init |> describe_expr()}"
             }
         }
         token.value += ")"
@@ -786,7 +810,7 @@ class AstData : AstVisitor {
         token.kind = "func_arg"
         token.name = "{arg.name}"
         if (arg.init != null) {
-            token.value = "{arg.init |> describe()}"
+            token.value = "{arg.init |> describe_expr()}"
         }
         token.tdk = TypeDeclKey(arg._type)
         token.alias = arg._type.alias |> string()
@@ -815,7 +839,7 @@ class AstData : AstVisitor {
         token.kind = "block_arg"
         token.name = "{arg.name}"
         if (arg.init != null) {
-            token.value = "{arg.init |> describe()}"
+            token.value = "{arg.init |> describe_expr()}"
         }
         token.tdk = TypeDeclKey(arg._type)
         token.alias = arg._type.alias |> string()
@@ -892,7 +916,7 @@ class AstData : AstVisitor {
         var token <- DasToken(expr, completion)
         token.name = "{expr.alias}"
         if (expr.subexpr != null) {
-            token.value = "{expr.subexpr |> describe()}"
+            token.value = "{expr.subexpr |> describe_expr()}"
             token |> fill_at(expr.subexpr.at)
             if (expr.subexpr._type != null) {
                 token.tdk = TypeDeclKey(expr.subexpr._type)
@@ -910,7 +934,7 @@ class AstData : AstVisitor {
             return
         }
         var token <- DasToken(expr, completion)
-        token.name = expr.describe()
+        token.name = expr.describe_expr()
         if (expr.constructor != null) {
             fill_at(token.declAt, expr.constructor.atDecl)
         }
@@ -922,7 +946,7 @@ class AstData : AstVisitor {
             return
         }
         var token <- DasToken(expr, completion)
-        token.name = "{expr.describe()}"
+        token.name = "{expr.describe_expr()}"
         token.value = "{expr.value}"
         // if (expr.bitfieldType != null) {
         //     token.tdk = TypeDeclKey(expr.bitfieldType)
