@@ -7,7 +7,7 @@ import { DECLARATIONS, MODIFIERS, SemanticType, Structure, findDeclarations, fin
 // Keywords, basic types, strings, numbers and comments are left to the grammar of the client.
 
 export const SEMANTIC_TOKEN_TYPES: SemanticType[] = ['namespace', 'type', 'struct', 'class', 'enum', 'enumMember', 'parameter', 'variable', 'property',
-	'function', 'method', 'decorator']
+	'function', 'method', 'decorator', 'keyword']
 
 /** `global` - variables of modules, `variable.global` in themes */
 export const SEMANTIC_TOKEN_MODIFIERS = ['global']
@@ -116,6 +116,24 @@ function isAnnotationBracket(tokens: CodeToken[], structure: Structure, i: numbe
 	return (parent < 0 || structure.bodies.has(parent)) && (tokens[i].first || prev === ']' || prev === ';')
 }
 
+/** Is it the name in `@@foo`, `@@mod::foo` or `@@<(a : int) : void> foo` */
+function isFunctionAddress(tokens: CodeToken[], i: number): boolean {
+	let before = i - 1
+	if (tokens[before]?.text === '::')
+		before -= 2
+	if (tokens[before]?.text === '>') {
+		let depth = 0
+		for (; before >= 0 && !['{', '}'].includes(tokens[before].text); before--) {
+			if (tokens[before].text === '>')
+				depth++
+			else if (tokens[before].text === '<' && --depth === 0)
+				break
+		}
+		before--
+	}
+	return tokens[before]?.text === '@@'
+}
+
 function variableType(variable: ScopeVariable): SemanticType | 'global' {
 	return variable.argument ? 'parameter' : variable.global ? 'global' : 'variable'
 }
@@ -175,14 +193,14 @@ function classify(tokens: CodeToken[], i: number, scope: ScopeView, names: NameL
 		if (tokens[parent - 1]?.text === 'auto')
 			return 'type'
 		// function<(name : type) : type>
-		if ((next === ':' || next === ',') && isArgumentsBracket(tokens, parent))
+		if ((next === ':' || next === ',') && (isArgumentsBracket(tokens, parent) || tokens[parent - 2]?.text === '@@'))
 			return 'parameter'
 	}
 	if (tokens[parent]?.text === '[' && ASSIGNS.has(next) && (prev === '[' || prev === ','))
 		return tokens[parent - 1]?.text === '(' ? 'parameter' : 'property' // foo([arg = 1])
 	if (prev === 'is' || prev === 'as') // variant field or a type
 		return names.type(name) ?? 'property'
-	if (prev === '@@')
+	if (isFunctionAddress(tokens, i))
 		return 'function'
 
 	if (prev !== '::') {
@@ -220,6 +238,9 @@ export function getSemanticTokens(text: string, defaultGen2: boolean, compilerNa
 				moduleLine = tok.line
 			else if (tok.first && (tok.text === 'options' || tok.text === 'expect'))
 				optionsLine = tok.line
+			// grammars read `@@foo` and `@capture` as annotations
+			if (tok.text === '@@' || tok.text === '@' && tokens[i + 1].text === 'capture')
+				res.push({ line: tok.line, column: tok.column, length: tok.text.length, type: 'keyword', global: false })
 			if (tok.kind !== 'id' || tok.line === optionsLine)
 				continue
 			const type = tok.line === moduleLine

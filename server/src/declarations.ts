@@ -4,7 +4,7 @@ import { Position, Range } from 'vscode-languageserver/node'
 // Declarations found in the text, they are available when the compiler can't read the file.
 
 export type SemanticType = 'namespace' | 'type' | 'struct' | 'class' | 'enum' | 'enumMember' | 'parameter' | 'variable' | 'property'
-	| 'function' | 'method' | 'decorator'
+	| 'function' | 'method' | 'decorator' | 'keyword'
 
 export const DECLARATIONS = new Map<string, SemanticType>([['struct', 'struct'], ['class', 'class'], ['enum', 'enum'], ['bitfield', 'enum'],
 	['variant', 'type'], ['tuple', 'type'], ['typedef', 'type']])
